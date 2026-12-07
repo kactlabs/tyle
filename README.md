@@ -37,13 +37,36 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
    (it clones SIMDe into `build/simde`, or set `SIMDE_DIR`). The harness is not part of the wheel build.
    It checks the packing code under SIMDe's emulation, not on real AVX-512 or AMX hardware.
 
+6. **Interleaved Q4_0 for aarch64 and AVX2 (§4.2):** `tyle.pack_q4_0_interleaved(blocks, n, k, variant)` is a
+   numpy port of llama.cpp `repack.cpp` (`make_block_q4_0x4`, `make_block_q4_0x8`, `repack_q4_0_to_q4_0_4_bl`,
+   `repack_q4_0_to_q4_0_8_bl`) for the `4x4` (NEON dotprod), `4x8` (NEON i8mm) and `8x8` (AVX2, SVE 256-bit)
+   variants. `tyle.make_q4_0_interleaved_tensor` stores it as `GROUPWISE` encoding with `SIMD_BLOCKED` layout and
+   `q4_0i.*` extras. `tyle.q4_0_interleaved_view` returns the `(N/R, K/32, tile_bytes)` grid.
+7. **Byte-exact check of the Q4_0 repack (§4.2):** `tools/verify_llamacpp_repack.py` cuts the repack code out of
+   `tyle/src/repack_ref.cpp` verbatim, compiles it with `tyle/src/verify_repack.cpp`, and compares bytes for all
+   three variants at three sizes each. Result: all match. The code is scalar C++, so the check runs natively
+   on arm64 and x86 with no SIMDe. `repack_ref.cpp` and `repack_ref.h` come from llama.cpp commit
+   `56354d960f6da37d0de1d52f3cc5254b24298423`. Only the packing is checked: no NEON, i8mm or AVX2 kernel
+   has consumed TYLE's output.
+
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
 
+### Repack path order (phase 1, A1)
+
+Order in which TYLE pre-bakes llama.cpp repack paths:
+
+1. **AMX:** done (item 4 and 5 above). Still to do: run the byte check on real AMX hardware.
+2. **aarch64 Q4_0:** done (items 6 and 7 above). The byte check runs natively. Still to do: run it on real
+   NEON i8mm / dotprod and AVX2 hardware with a kernel consuming the output.
+3. **KleidiAI:** after aarch64 Q4_0. Its packed formats depend on the library version and kernel variant, so
+   the recipe ID must record both.
+4. **RISC-V:** last, until there is hardware and demand.
+
 ### Not Yet
 
-1. **Encodings and layouts without a packer (§4.1, §4.2):** `GROUPWISE`, `CODEBOOK` and `SIMD_BLOCKED`
-   exist only as enum values.
+1. **Encodings and layouts without a packer (§4.1, §4.2):** `CODEBOOK` exists only as an enum value.
+   `GROUPWISE` and `SIMD_BLOCKED` have a packer for Q4_0 only (item 6).
 2. **Activation-sparsity block (open item 6):** `HAS_SPARSITY` is reserved in the spec but not specified.
    The reader accepts the flag and ignores any block.
 3. **GPU repack (§8, open item 5):** `gpu_offload_score` is stored, but the writer never sets
