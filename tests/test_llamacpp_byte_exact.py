@@ -4,6 +4,7 @@ Skipped when the tools they need are missing: a C++ compiler, and for the AMX ch
 """
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,22 @@ class ByteExactTests(unittest.TestCase):
         self.assertIn("ALL MATCH", result.stdout)
         for recipe in ("4x4", "4x8", "8x8"):
             self.assertIn(f"ok   {recipe}", result.stdout)
+        if platform.machine().lower() in ("arm64", "aarch64"):  # the SME2 pack routine only builds on AArch64
+            for svl in (128, 256, 512, 1024, 2048):
+                self.assertIn(f"ok   sme2 SVL={svl:4d}", result.stdout)
+        else:
+            self.assertIn("skip sme2", result.stdout)
+
+    @unittest.skipIf(shutil.which(os.environ.get("CC", "clang")) is None, "C compiler not found")
+    def test_kleidiai_q8_0_requantization_and_packing_match(self):
+        result = run_harness("verify_kleidiai_q8.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ALL MATCH", result.stdout)
+        self.assertIn("ok   requantize", result.stdout)
+        for recipe in ("dotprod", "i8mm", "sve"):
+            self.assertIn(f"ok   pack {recipe}", result.stdout)
+        for svl in (128, 256, 512, 1024, 2048):
+            self.assertIn(f"ok   pack sme SVL={svl:4d}", result.stdout)
 
     @unittest.skipUnless(
         os.environ.get("SIMDE_DIR") or (ROOT / "build" / "simde").exists(),

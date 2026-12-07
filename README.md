@@ -61,6 +61,37 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
    llama.cpp pins; Apache-2.0, see the SPDX headers) and compares bytes and packed size for all three recipes,
    including N not a multiple of `nr`. Result: all match. It is plain C and runs natively. Only the packing is
    checked: no KleidiAI micro-kernel has consumed TYLE's output.
+10. **KleidiAI SME2 Q4_0 (§4.2):** `tyle.pack_q4_0_kleidiai_sme2(blocks, n, k, svl_bits)` reproduces
+    `kai_run_rhs_pack_nxk_qsi4c32ps1s0scalef16_qsu4c32s16s0_neon`, which llama.cpp uses for both SME2 Q4_0
+    kernels (`nr = 4 * SVL/32`, `kr=4`, `sr=2`). The layout differs from item 8: per group of `nr` rows,
+    all 32-column blocks' weights come first (8 words of 4 weights per block, natural order, no XOR, one word
+    per row), then the fp16 scales. The bytes depend on the CPU's streaming vector length, so
+    `tyle.q4_0_kleidiai_sme2_view(t, expected_svl_bits)` rejects a tensor packed for another SVL or KleidiAI
+    version. KleidiAI leaves the rows of a final partial group unwritten; TYLE zero-fills them.
+    `tyle.make_q4_0_kleidiai_sme2_tensor` builds the tensor.
+11. **Byte-exact check of SME2 packing (§4.2):** `tools/verify_kleidiai.py` also compiles KleidiAI's SME2 pack
+    routine and compares bytes and size for SVL 128 to 2048 bits, including partial final groups. Result: all
+    match. The routine uses NEON intrinsics, so this part runs only on AArch64 and is skipped elsewhere. No SME2
+    micro-kernel has run, because that needs SME2 hardware.
+12. **KleidiAI Q8_0 (§4.2):** `tyle.pack_q8_0_kleidiai(blocks, n, k, recipe, svl_bits=None)` does what llama.cpp
+    does for Q8_0 weights, in two steps. First `tyle.requantize_q8_0_per_channel`: KleidiAI's Q8 kernels take
+    one scale per row, so llama.cpp replaces the per-32 block scales with `max|value| / 127` over the row and
+    re-rounds every value to int8 in [-127, 127]. **This is lossy**: a row whose blocks have different scales
+    loses the small blocks' precision, and a block far below the row maximum can round to zero. Then
+    `tyle.pack_qsi8cx` runs `kai_run_rhs_pack_nxk_qsi8cxp_qsi8cx_neon` (KleidiAI v1.32.0, `sr=1`,
+    `lhs_zero_point=1`). Per group of `nr` rows it stores the int8 weights in chunks of `kr` with rows
+    interleaved, then per-row int32 sums, float32 scales and a zero bias block; missing rows repeat the last
+    row. Recipes: `dotprod` (nr 4, kr 4), `i8mm` (nr 4, kr 8), `sve` (nr 8, kr 8, 256-bit SVE) and `sme`
+    (nr = 4 * SVL/32, kr 4, SME and SME2 give the same bytes). `tyle.make_q8_0_kleidiai_tensor` stores
+    `kleidiai.*` extras including `requantization`, and `tyle.q8_0_kleidiai_view` rejects another KleidiAI
+    version or, for `sme`, another SVL. The `sve` parameters come from llama.cpp's adapter table and its
+    `nr == gemv.nr` assertion and were not run on SVE hardware.
+13. **Byte-exact check of Q8_0 (§4.2):** `tools/verify_kleidiai_q8.py` checks both steps against the originals.
+    The requantization loop is cut verbatim out of `tyle/src/kleidiai_llamacpp_ref.cpp` (llama.cpp
+    `ggml-cpu/kleidiai/kleidiai.cpp`, commit `56354d960f6da37d0de1d52f3cc5254b24298423`) and compared on int8
+    values and the float scale bits. The packing is compared with KleidiAI's own routine for every recipe and
+    SVL 128 to 2048, including N not a multiple of `nr`. Result: all match. Q6_K, which llama.cpp feeds
+    through the same path, is not covered.
 
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
@@ -72,9 +103,10 @@ Order in which TYLE pre-bakes llama.cpp repack paths:
 1. **AMX:** done (item 4 and 5 above). Still to do: run the byte check on real AMX hardware.
 2. **aarch64 Q4_0:** done (items 6 and 7 above). The byte check runs natively. Still to do: run it on real
    NEON i8mm / dotprod and AVX2 hardware with a kernel consuming the output.
-3. **KleidiAI:** done for Q4_0 on NEON dotprod, NEON i8mm and SVE i8mm (items 8 and 9 above); the version is
-   stored with each tensor. Still to do: SME and SME2 kernels (other pack functions, vector-length dependent
-   `nr`), and KleidiAI's Q8_0 and Q4_K paths.
+3. **KleidiAI:** done for Q4_0 on NEON dotprod, NEON i8mm, SVE i8mm and SME2 (items 8 to 11 above) and for Q8_0
+   on NEON dotprod, NEON i8mm, SVE and SME/SME2 (items 12 and 13); the KleidiAI version is stored with each
+   tensor, and SME tensors also store the SVL. Still to do: KleidiAI's Q4_K and Q6_K paths, and the non-SME2
+   SME kernels for Q4_0 if llama.cpp adds them.
 4. **RISC-V:** last, until there is hardware and demand.
 
 ### Not Yet
@@ -162,13 +194,13 @@ tiles = tyle.amx_view(tyle.load("model.tyle").tensor("blk.0.ffn_up"))
 ```
 
 The tests use only the standard library `unittest`. They cover the container (header, metadata, alignment,
-schedule, NUMA), the LUT, AMX, interleaved Q4_0 and KleidiAI packers, and the three byte-exact harnesses
-(llama.cpp AMX, llama.cpp Q4_0 repack, KleidiAI). The harness tests skip when `clang++` (or `clang` for the
+schedule, NUMA), the LUT, AMX, interleaved Q4_0 and KleidiAI packers, and the four byte-exact harnesses
+(llama.cpp AMX, llama.cpp Q4_0 repack, KleidiAI Q4_0, KleidiAI Q8_0). The harness tests skip when `clang++` (or `clang` for the
 KleidiAI one) is missing, and the AMX one also skips without a SIMDe checkout
 (set `SIMDE_DIR`, or run `tools/verify_llamacpp.py` once to clone it). The native packer tests skip when
 `tyle._amxpack` is not built.
 
-`python tools/mutation_check.py` checks the tests themselves. It applies 48 small bugs one at a time to a
+`python tools/mutation_check.py` checks the tests themselves. It applies 80 small bugs one at a time to a
 scratch copy of the Python sources and reports any the suite fails to catch. It exits 1 if a mutation
 survives or no longer applies. It does not mutate the C++ packer.
 

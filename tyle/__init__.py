@@ -7,8 +7,13 @@ from .amx import (
 )
 from .arm import make_q4_0_interleaved_tensor, pack_q4_0_interleaved, q4_0_interleaved_view, q4_0_tile_bytes
 from .kleidiai import (
-    KLEIDIAI_VERSION, kleidiai_packed_size, kleidiai_recipe, make_q4_0_kleidiai_tensor, pack_q4_0_kleidiai,
-    q4_0_kleidiai_view,
+    KLEIDIAI_VERSION, kleidiai_packed_size, kleidiai_recipe, kleidiai_sme2_packed_size, make_q4_0_kleidiai_sme2_tensor,
+    make_q4_0_kleidiai_tensor, pack_q4_0_kleidiai, pack_q4_0_kleidiai_sme2, q4_0_kleidiai_sme2_view,
+    q4_0_kleidiai_view, sme2_nr,
+)
+from .kleidiai_q8 import (
+    make_q8_0_kleidiai_tensor, pack_q8_0_kleidiai, pack_qsi8cx, q8_0_kleidiai_view, q8_packed_size, q8_recipe,
+    requantize_q8_0_per_channel,
 )
 from .lut import LutParams, lut_params, lut_view, make_lut_tensors, pack_lut_weights
 from .reader import TyleFormatError, load
@@ -24,6 +29,10 @@ __all__ = [
     "make_q4_0_interleaved_tensor", "pack_q4_0_interleaved", "q4_0_interleaved_view", "q4_0_tile_bytes",
     "KLEIDIAI_VERSION", "kleidiai_packed_size", "kleidiai_recipe", "make_q4_0_kleidiai_tensor",
     "pack_q4_0_kleidiai", "q4_0_kleidiai_view",
+    "kleidiai_sme2_packed_size", "make_q4_0_kleidiai_sme2_tensor", "pack_q4_0_kleidiai_sme2",
+    "q4_0_kleidiai_sme2_view", "sme2_nr",
+    "make_q8_0_kleidiai_tensor", "pack_q8_0_kleidiai", "pack_qsi8cx", "q8_0_kleidiai_view", "q8_packed_size",
+    "q8_recipe", "requantize_q8_0_per_channel",
     "LutParams", "lut_params", "lut_view", "make_lut_tensors", "pack_lut_weights",
     "constants", "load", "write", "TyleFormatError",
     "NumaShard", "ScheduleEntry", "Tensor", "TyleFile", "Typed",
