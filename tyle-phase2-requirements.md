@@ -73,10 +73,10 @@ Conventions for all items:
 
 ### A. Zero-repack loading
 
-**A1. Byte-identical AMX packing.** *Status: done and verified under SIMDe emulation.*
+**A1. Byte-identical AMX packing.** *Status: done and verified under SIMDe emulation; reference files pinned to llama.cpp `56354d96`.*
 - Requirement: `_amxpack` output equals llama.cpp's `pack_B` output byte for byte, so `mmq_ref.cpp` kernels read it unchanged.
 - Technique: `tools/verify_llamacpp.py` extracts the packing code verbatim from `mmq_ref.cpp`, compiles it, and compares bytes for q4_0, q4_1, q8_0, q4_K, q5_K, q6_K and iq4_xs. Tile sizes are 288, 320, 608, 2368, 2880, 3360 and 2208 bytes.
-- Acceptance: the harness prints `ALL MATCH`. Open: run it natively on an AMX machine and pin the llama.cpp commit that `mmq_ref.cpp` came from.
+- Acceptance: the harness prints `ALL MATCH`, after checking that `mmq_ref.cpp` and `ggml_common_ref.h` have the git blob hashes of llama.cpp `56354d96`. Open: run it natively on an AMX machine.
 
 **A2. No fix-up pass at load.**
 - Requirement: the loader performs zero writes to tensor memory. Scales, mins and s8s8 compensation values live inside each tile.

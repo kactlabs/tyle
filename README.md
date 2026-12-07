@@ -35,6 +35,10 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
    Result: all seven quants match at three sizes each, and the tile sizes equal llama.cpp's `get_tile_size`.
    Run it with `python tools/verify_llamacpp.py` after `pip install -e .`. It needs `clang++` and `git`
    (it clones SIMDe into `build/simde`, or set `SIMDE_DIR`). The harness is not part of the wheel build.
+   `mmq_ref.cpp` and `ggml_common_ref.h` are byte-identical to llama.cpp commit
+   `56354d960f6da37d0de1d52f3cc5254b24298423` (`ggml/src/ggml-cpu/amx/mmq.cpp`, last changed in `37a77fb`,
+   and `ggml/src/ggml-common.h`, last changed in `85c5522`). The harness checks their git blob hashes first
+   and stops if either file differs.
    It checks the packing code under SIMDe's emulation, not on real AVX-512 or AMX hardware.
 
 6. **Interleaved Q4_0 for aarch64 and AVX2 (§4.2):** `tyle.pack_q4_0_interleaved(blocks, n, k, variant)` is a
@@ -71,8 +75,8 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
     `tyle.make_q4_0_kleidiai_sme2_tensor` builds the tensor.
 11. **Byte-exact check of SME2 packing (§4.2):** `tools/verify_kleidiai.py` also compiles KleidiAI's SME2 pack
     routine and compares bytes and size for SVL 128 to 2048 bits, including partial final groups. Result: all
-    match. The routine uses NEON intrinsics, so this part runs only on AArch64 and is skipped elsewhere. No SME2
-    micro-kernel has run, because that needs SME2 hardware.
+    match. The routine uses NEON intrinsics, so this part runs only on AArch64 and is skipped elsewhere. The
+    SME2 kernel itself is run on these bytes in item 17.
 12. **KleidiAI Q8_0 (§4.2):** `tyle.pack_q8_0_kleidiai(blocks, n, k, recipe, svl_bits=None)` does what llama.cpp
     does for Q8_0 weights, in two steps. First `tyle.requantize_q8_0_per_channel`: KleidiAI's Q8 kernels take
     one scale per row, so llama.cpp replaces the per-32 block scales with `max|value| / 127` over the row and
@@ -117,7 +121,21 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
     the vector length through a function KleidiAI writes in assembly, so the harness supplies its own, and any
     AArch64 machine can check SVL 128 to 2048 bits without SME hardware. Bytes, packed size and `nr` match for
     every case, including N that is not a multiple of `nr`. It builds only on AArch64 and is skipped
-    elsewhere. No SME2 micro-kernel has run.
+    elsewhere. The SME2 kernel itself is run on these bytes in item 17.
+17. **Real SME2 kernels on TYLE-packed weights:** `tools/run_kleidiai_kernels.py` executes KleidiAI v1.32.0's own
+    SME2 GEMV micro-kernels (compiled unchanged from the source archive, which it downloads into `build/` and
+    checks against the MD5 llama.cpp pins, or takes from `KLEIDIAI_SRC`) on weights packed by TYLE, with the
+    activation packers llama.cpp pairs with them: Q4_0 (`qsi8d32p1x4_qsi4c32p4vlx4_1x4vl_sme2_sdot`), Q8_0 and
+    Q6_K (`qai8dxp1x4_qsi8cxp4vlx4_1x4vl_sme2_dot`) and Q4_K (`qsi8d32p1x4_qai4c32p16vsx4s1s0sf16_1x16vs_sme2_dot`).
+    Each output `y = W x` is compared with a numpy model of the kernel's arithmetic (same activation
+    quantization, exact integer dot products); the relative error must stay below 1e-5. On an Apple M4 Max
+    (SVL 512 bits) it is 3e-8 to 5e-7 for every kernel and shape, including N not a multiple of `nr`. Against
+    the plain float product of the dequantized weights it is 3e-3 to 1.3e-2, the cost of 8-bit activations
+    and, for Q8_0/Q6_K, the per-row requantization. A control that packs the weights with two rows swapped
+    gives 8e-2 or more, so the check sees a wrong layout. Kernel and pack files are built with SVE2/SME2 but
+    no auto-vectorization, and everything else with NEON only, because the M4 runs SVE instructions only in
+    streaming mode. Needs an SME2 CPU; otherwise it prints a skip line. Not covered: the SME2 GEMM (m > 1)
+    kernels, and the NEON/SVE KleidiAI kernels.
 
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
@@ -126,20 +144,21 @@ metadata block as `tensor.<name>.<key>`.
 
 Order in which TYLE pre-bakes llama.cpp repack paths:
 
-1. **AMX:** done (item 4 and 5 above). Still to do: run the byte check on real AMX hardware.
+1. **AMX:** done (item 4 and 5 above), with the reference files pinned to llama.cpp `56354d96`. Still to do:
+   run the byte check and an AMX kernel on real AMX hardware.
 2. **aarch64 Q4_0:** done (items 6 and 7 above). The byte check runs natively. Still to do: run it on real
    NEON i8mm / dotprod and AVX2 hardware with a kernel consuming the output.
 3. **KleidiAI:** done for Q4_0 on NEON dotprod, NEON i8mm, SVE i8mm and SME2 (items 8 to 11 above) and for Q8_0
    on NEON dotprod, NEON i8mm, SVE and SME/SME2 (items 12 and 13), Q6_K through the same int8 path (item 14),
    and Q4_K on SME2 (items 15 and 16); the KleidiAI version is stored with each tensor, and SME tensors also
-   store the SVL. Still to do: the non-SME2 SME kernels for Q4_0 if llama.cpp adds them, and running any of
-   these layouts through a real KleidiAI micro-kernel.
+   store the SVL. The SME2 GEMV kernels run correctly on TYLE's bytes (item 17). Still to do: the non-SME2
+   SME kernels for Q4_0 if llama.cpp adds them, and running the GEMM and NEON/SVE kernels.
 4. **RISC-V:** last, until there is hardware and demand.
 
 ### Not Yet
 
 1. **Encodings and layouts without a packer (§4.1, §4.2):** `CODEBOOK` exists only as an enum value.
-   `GROUPWISE` and `SIMD_BLOCKED` have a packer for Q4_0 only (item 6).
+   `GROUPWISE` with `SIMD_BLOCKED` is used by the Q4_0 interleave and the KleidiAI packers (items 6 to 16).
 2. **Activation-sparsity block (open item 6):** `HAS_SPARSITY` is reserved in the spec but not specified.
    The reader accepts the flag and ignores any block.
 3. **GPU repack (§8, open item 5):** `gpu_offload_score` is stored, but the writer never sets
@@ -148,8 +167,9 @@ Order in which TYLE pre-bakes llama.cpp repack paths:
    64-byte aligned. There is no 2 MB huge-page or straddle-avoidance logic.
 5. **Versioning rules (open item 8):** the reader rejects a different major version only. Unknown
    `encoding` or `tile_layout` values are not handled.
-6. **Kernels (outside the format):** nothing runs LUT or AMX matmuls, so no model output has been checked.
-   The AMX packing was never run on AMX hardware.
+6. **Kernels (outside the format):** only the KleidiAI SME2 GEMV kernels have run on TYLE-packed weights
+   (item 17). Nothing runs LUT, AMX, NEON or SVE matmuls, so no full model output has been checked. The AMX
+   packing was never run on AMX hardware.
 7. **Converter (outside the format):** nothing turns a HF or GGUF model into `.tyle` yet.
 8. **Spec sync:** the LUT scales go in a separate `<name>.scales` tensor, and `lut.biased_uint` and
    `lut.scales_tensor` are extra keys. They need to be added to spec §4.3 or removed.
@@ -222,7 +242,9 @@ tiles = tyle.amx_view(tyle.load("model.tyle").tensor("blk.0.ffn_up"))
 
 The tests use only the standard library `unittest`. They cover the container (header, metadata, alignment,
 schedule, NUMA), the LUT, AMX, interleaved Q4_0 and KleidiAI packers, and the five byte-exact harnesses
-(llama.cpp AMX, llama.cpp Q4_0 repack, KleidiAI Q4_0, KleidiAI Q8_0 and Q6_K, KleidiAI Q4_K). The harness tests skip when `clang++` (or `clang` for the
+(llama.cpp AMX, llama.cpp Q4_0 repack, KleidiAI Q4_0, KleidiAI Q8_0 and Q6_K, KleidiAI Q4_K). `tests/test_kleidiai_kernels.py` runs item 17's real SME2 kernels; it skips without an SME2 CPU or without
+the KleidiAI source locally (set `KLEIDIAI_SRC`, or run `tools/run_kleidiai_kernels.py` once), so the suite
+never downloads anything. The harness tests skip when `clang++` (or `clang` for the
 KleidiAI one) is missing, and the AMX one also skips without a SIMDe checkout
 (set `SIMDE_DIR`, or run `tools/verify_llamacpp.py` once to clone it). The native packer tests skip when
 `tyle._amxpack` is not built.

@@ -12,6 +12,7 @@ Env: SIMDE_DIR (path to a SIMDe checkout; cloned into build/simde if unset), CXX
 """
 
 import ctypes
+import hashlib
 import os
 import subprocess
 import sys
@@ -23,6 +24,29 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "tyle" / "src"
 BUILD = ROOT / "build"
 SIMDE_URL = "https://github.com/simd-everywhere/simde.git"
+
+# llama.cpp commit the reference files are identical to, and their git blob hashes at that commit
+# (`git rev-parse <commit>:<path>`). mmq.cpp last changed in 37a77fb (#24806), ggml-common.h in 85c5522 (#27402).
+LLAMACPP_COMMIT = "56354d960f6da37d0de1d52f3cc5254b24298423"
+REFERENCE_BLOBS = {
+    "mmq_ref.cpp": ("ggml/src/ggml-cpu/amx/mmq.cpp", "9f3a744b5de32658c5f0cb1b100d2fc9e9c0e38a"),
+    "ggml_common_ref.h": ("ggml/src/ggml-common.h", "1dbbe326d0fc6a5ce8a86d237cb94901340443af"),
+}
+
+
+def git_blob_hash(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def check_reference_files() -> None:
+    """Stop if a reference file is not byte-identical to llama.cpp at LLAMACPP_COMMIT."""
+    for name, (upstream, want) in REFERENCE_BLOBS.items():
+        got = git_blob_hash((SRC / name).read_bytes())
+        if got != want:
+            raise SystemExit(
+                f"tyle/src/{name} is not llama.cpp {LLAMACPP_COMMIT}:{upstream} (blob {got}, expected {want})"
+            )
+        print(f"ref  tyle/src/{name} == llama.cpp {LLAMACPP_COMMIT[:8]}:{upstream}")
 
 
 def between(text: str, start: str, end: str) -> str:
@@ -83,6 +107,7 @@ def main() -> int:
     sys.path.insert(0, str(ROOT))
     from tyle import _amxpack
 
+    check_reference_files()
     ref = build_reference()
     rng = np.random.default_rng(12345)
     failures = 0
