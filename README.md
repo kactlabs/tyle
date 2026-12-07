@@ -153,6 +153,22 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
     blocks and repacking them into private buffers, as llama.cpp's CPU_REPACK buffer does, adds a 35 MiB copy
     (61 MiB footprint with numpy's temporaries) and about 0.3 s of numpy repack time, against about 10 ms for
     TYLE. Both paths give bit-identical outputs that match the exact kernel model.
+20. **exec_order prefetch (requirements A3):** `tyle.Prefetcher(tf, window=W)` runs a background thread that keeps
+    read-ahead W steps ahead of the consumer, in `exec_order_index` order (`tyle.exec_order_steps` groups the
+    tensors by step and gives each step's page-aligned byte range; with `FLAG_EXEC_ORDER` consecutive steps
+    are contiguous). The consumer calls `begin(step)` and never blocks. The default method is `F_RDADVISE`,
+    macOS's asynchronous read-ahead; `method="willneed"` uses `madvise(MADV_WILLNEED)`, which has no
+    measurable effect for file mappings on macOS. `tyle.load` now records the mapping and path on the
+    `TyleFile`. `tyle.evict_page_cache` (msync `MS_INVALIDATE`, no root needed) and `tyle.resident_fraction`
+    (mincore) make and verify a cold start; both are macOS only.
+21. **Cold first-token benchmark on Apple M4 (requirements A3):** `tools/bench_prefetch.py` times `tyle.load` plus
+    one SME2 GEMV per layer over 96 Q4_0 layers (864 MiB), each run in a fresh process on an evicted file
+    (mincore shows 0.0% resident before every run), 5 runs per mode, round-robin. On the internal SSD (APPLE
+    SSD AP1024Z, 6.5 GB/s cold sequential read), median times: plain mmap 1512 ms; `F_RDADVISE` with W = 1,
+    4 and 16: 153, 152 and 148 ms (10.2x for W = 16, about 95% of the disk's sequential speed); `MADV_WILLNEED`
+    with W = 4: 1455 ms (1.04x); `F_RDADVISE` on the whole file at load: 202 ms; warm (compute only): 71 ms.
+    The window size matters little on this disk; W = 16 is best. `--quick` runs a 12-layer version for the
+    test suite. Only the internal SSD was measured: there is no external or network disk on this machine.
 
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
@@ -267,7 +283,7 @@ KleidiAI one) is missing, and the AMX one also skips without a SIMDe checkout
 (set `SIMDE_DIR`, or run `tools/verify_llamacpp.py` once to clone it). The native packer tests skip when
 `tyle._amxpack` is not built.
 
-`python tools/mutation_check.py` checks the tests themselves. It applies 121 small bugs one at a time to a
+`python tools/mutation_check.py` checks the tests themselves. It applies 133 small bugs one at a time to a
 scratch copy of the Python sources and reports any the suite fails to catch. A mutation only counts as killed
 when a named test fails; a run that exits non-zero without one (a crash) is reported as unclear, with its full
 output in `build/mutation_unclear/`. It exits 1 if a mutation survives, is unclear, or no longer applies. It does not mutate the C++ packer.

@@ -121,4 +121,4 @@ def load(path: str) -> TyleFile:
     schedule = _read_schedule(buf, sched_off) if sched_off else []
     sockets, shards = _read_numa(buf, numa_off) if numa_off else (0, [])
     return TyleFile(metadata=model_meta, tensors=tensors, flags=flags, schedule=schedule,
-                    numa_socket_count=sockets, numa_shards=shards, version=(major, minor))
+                    numa_socket_count=sockets, numa_shards=shards, version=(major, minor), mapping=mm, path=path)

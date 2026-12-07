@@ -83,10 +83,10 @@ Conventions for all items:
 - Technique: pack-time only. q8_0 tiles already hold 512 B of quants, 32 B of fp16 scales and 64 B of int32 compensation. Extend the same rule to the K-quant tiles (sub-block scales and mins) and record the intra-tile offsets of each field in the layout descriptor.
 - Acceptance: map the file `PROT_READ`, run a forward pass, and confirm `Private_Dirty` is 0 for the tensor region in `/proc/<pid>/smaps`. Any copy-on-write page fails the test. On macOS (Apple M4), `vmmap` replaces `smaps`: the file's mappings must be `r--` with 0 dirty bytes, every kernel weight pointer must lie inside them, and `phys_footprint` must not grow by more than 2% of the weights; a copy-on-write control must show as dirty (`tools/check_zero_repack.py`).
 
-**A3. `exec_order_index` drives prefetch.**
+**A3. `exec_order_index` drives prefetch.** *Status: done on Apple M4 for the internal SSD (README items 20 and 21).*
 - Requirement: first-token latency on a cold page cache beats an unadvised mmap.
 - Technique: a prefetch thread walks tensors in `exec_order_index` order and calls `madvise(MADV_WILLNEED)` on a sliding window of the next W layers (W configurable). Because the file stores tensors in that order, each window is one contiguous range.
-- Acceptance: drop the page cache, then measure time to first token with the prefetch on and off, for 3 window sizes. Report the best W per disk type (NVMe, SATA SSD, network disk).
+- Acceptance: drop the page cache, then measure time to first token with the prefetch on and off, for 3 window sizes. Report the best W per disk type (NVMe, SATA SSD, network disk). On macOS (Apple M4), `MADV_WILLNEED` has no measurable effect for file mappings, so the prefetcher uses `fcntl(F_RDADVISE)`; the page cache is dropped per file with msync `MS_INVALIDATE` and checked with mincore (`tools/bench_prefetch.py`). Measured on the internal SSD: best W = 16, 148 ms against 1512 ms without prefetch for 864 MiB.
 
 **A4. Huge pages.**
 - Requirement: the file can be aligned for 2 MiB pages, and the loader reports whether huge pages were actually used. *(verify)*

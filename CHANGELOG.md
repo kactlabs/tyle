@@ -37,7 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tools/check_zero_repack.py`, which shows on Apple M4 that SME2 kernels use TYLE weights straight from a
   read-only, clean file mapping, and measures the memory and load time of llama.cpp-style runtime repacking for
   comparison.
-- Test suite in `tests/` (standard library `unittest`, 214 tests) and `tools/mutation_check.py`, which applies
+- `tyle.Prefetcher`, a background thread that keeps read-ahead a window of steps ahead of the consumer in
+  `exec_order_index` order, using macOS `F_RDADVISE` by default (`method="willneed"` for `MADV_WILLNEED`), and
+  `tyle.exec_order_steps`, `tyle.evict_page_cache` and `tyle.resident_fraction`.
+- `TyleFile.mapping` and `TyleFile.path`, set by `tyle.load`.
+- `tools/bench_prefetch.py`, which measures cold first-token time with and without prefetch on Apple M4.
+- Test suite in `tests/` (standard library `unittest`, 232 tests) and `tools/mutation_check.py`, which applies
   small bugs to a scratch copy and reports any the tests miss.
 - `tyle-phase2-requirements.md` with technique requirements and acceptance tests for items A1 to D32.
 

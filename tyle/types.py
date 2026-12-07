@@ -62,6 +62,10 @@ class TyleFile:
     numa_socket_count: int = 0
     numa_shards: List[NumaShard] = field(default_factory=list)
     version: Tuple[int, int] = (0, 1)
+    # Set by tyle.load: the read-only mmap the tensor payloads are views of, and the file it maps.
+    # Both are None for a TyleFile built in memory.
+    mapping: Optional[Any] = field(default=None, repr=False, compare=False)
+    path: Optional[str] = field(default=None, compare=False)
 
     def tensor(self, name: str) -> Optional[Tensor]:
         for t in self.tensors:

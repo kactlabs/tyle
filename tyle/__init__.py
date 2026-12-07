@@ -18,6 +18,7 @@ from .kleidiai_q8 import (
 )
 from .kleidiai_q4k import make_q4_K_kleidiai_tensor, pack_q4_K_kleidiai, q4_K_kleidiai_view, q4_K_packed_size
 from .layout import check_layout, field_view, layout_fields
+from .prefetch import Prefetcher, evict_page_cache, exec_order_steps, resident_fraction
 from .lut import LutParams, lut_params, lut_view, make_lut_tensors, pack_lut_weights
 from .reader import TyleFormatError, load
 from .types import NumaShard, ScheduleEntry, Tensor, TyleFile, Typed
@@ -40,6 +41,7 @@ __all__ = [
     "dequantize_q6_K", "make_q6_K_kleidiai_tensor", "pack_q6_K_kleidiai", "q6_K_kleidiai_view",
     "requantize_q6_K_per_channel",
     "check_layout", "field_view", "layout_fields",
+    "Prefetcher", "evict_page_cache", "exec_order_steps", "resident_fraction",
     "LutParams", "lut_params", "lut_view", "make_lut_tensors", "pack_lut_weights",
     "constants", "load", "write", "TyleFormatError",
     "NumaShard", "ScheduleEntry", "Tensor", "TyleFile", "Typed",
