@@ -84,15 +84,28 @@ def load(path: str) -> TyleFile:
     metadata, _ = decode_metadata(buf, meta_off)
     raw, pool_pos = _read_directory(buf, dir_off, count)
 
+    names = [
+        bytes(buf[pool_pos + r["name_off"] : pool_pos + r["name_off"] + r["name_len"]]).decode("utf-8") for r in raw
+    ]
+    # A stored key "tensor.<name>.<key>" is ambiguous when one tensor name is a prefix of another
+    # ("w" and "w.scales"), so each key goes to the tensor with the longest matching name.
+    extras_by_tensor: Dict[str, Dict[str, object]] = {name: {} for name in names}
+    for key, value in metadata.items():
+        if not key.startswith("tensor."):
+            continue
+        rest = key[len("tensor."):]
+        owners = [n for n in extras_by_tensor if rest.startswith(n + ".")]
+        if owners:
+            owner = max(owners, key=len)
+            extras_by_tensor[owner][rest[len(owner) + 1 :]] = value
+
     tensors: List[Tensor] = []
-    for r in raw:
-        name = bytes(buf[pool_pos + r["name_off"] : pool_pos + r["name_off"] + r["name_len"]]).decode("utf-8")
+    for r, name in zip(raw, names):
         start = data_off + r["data_off"]
         end = start + r["data_len"]
         if end > len(buf):
             raise TyleFormatError(f"tensor {name!r} extends past end of file")
-        prefix = f"tensor.{name}."
-        extras: Dict[str, object] = {k[len(prefix):]: v for k, v in metadata.items() if k.startswith(prefix)}
+        extras = extras_by_tensor[name]
         payload = np.frombuffer(buf[start:end], dtype=np.uint8)
         dtype = extras.get("dtype")
         if r["encoding"] == C.ENC_RAW and isinstance(dtype, str):

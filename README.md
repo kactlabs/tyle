@@ -49,6 +49,19 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
    `56354d960f6da37d0de1d52f3cc5254b24298423`. Only the packing is checked: no NEON, i8mm or AVX2 kernel
    has consumed TYLE's output.
 
+8. **KleidiAI Q4_0 (§4.2):** `tyle.pack_q4_0_kleidiai(blocks, n, k, recipe)` reproduces the RHS packing llama.cpp
+   runs for Q4_0 before calling KleidiAI kernels (`kai_run_rhs_pack_nxk_qsi4c32pscalef16_qsu4c32s16s0`, KleidiAI
+   v1.32.0, with `bl=32`, `sr=2`, zero points 1 and 8). Recipes are `4x4` (nr 4, kr 8, NEON dotprod), `4x8`
+   (nr 4, kr 16, NEON i8mm) and `8x8` (nr 8, kr 16, SVE i8mm). When N is not a multiple of `nr`, the missing
+   rows repeat the last row, as KleidiAI does. For N that is a multiple of `nr`, the bytes equal the item 6
+   interleave of the same name. `tyle.make_q4_0_kleidiai_tensor` stores `kleidiai.*` extras including the
+   KleidiAI version, and `tyle.q4_0_kleidiai_view` rejects a tensor packed for another version.
+9. **Byte-exact check against KleidiAI (§4.2):** `tools/verify_kleidiai.py` compiles KleidiAI's own pack routine
+   (`tyle/src/kleidiai_ref/`, copied unchanged from the v1.32.0 source archive, whose MD5 matches the one
+   llama.cpp pins; Apache-2.0, see the SPDX headers) and compares bytes and packed size for all three recipes,
+   including N not a multiple of `nr`. Result: all match. It is plain C and runs natively. Only the packing is
+   checked: no KleidiAI micro-kernel has consumed TYLE's output.
+
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
 
@@ -59,8 +72,9 @@ Order in which TYLE pre-bakes llama.cpp repack paths:
 1. **AMX:** done (item 4 and 5 above). Still to do: run the byte check on real AMX hardware.
 2. **aarch64 Q4_0:** done (items 6 and 7 above). The byte check runs natively. Still to do: run it on real
    NEON i8mm / dotprod and AVX2 hardware with a kernel consuming the output.
-3. **KleidiAI:** after aarch64 Q4_0. Its packed formats depend on the library version and kernel variant, so
-   the recipe ID must record both.
+3. **KleidiAI:** done for Q4_0 on NEON dotprod, NEON i8mm and SVE i8mm (items 8 and 9 above); the version is
+   stored with each tensor. Still to do: SME and SME2 kernels (other pack functions, vector-length dependent
+   `nr`), and KleidiAI's Q8_0 and Q4_K paths.
 4. **RISC-V:** last, until there is hardware and demand.
 
 ### Not Yet
@@ -140,6 +154,23 @@ tiles = tyle.amx_q8_0_view(tyle.load("model.tyle").tensor("blk.0.ffn_up"))
 tensor = tyle.make_amx_tensor("blk.0.ffn_up", "q4_K", blocks, n=N, k=K)
 tiles = tyle.amx_view(tyle.load("model.tyle").tensor("blk.0.ffn_up"))
 ```
+
+## Tests
+
+```
+/opt/miniconda3/envs/test12/bin/python -m unittest discover -s tests -t .
+```
+
+The tests use only the standard library `unittest`. They cover the container (header, metadata, alignment,
+schedule, NUMA), the LUT, AMX, interleaved Q4_0 and KleidiAI packers, and the three byte-exact harnesses
+(llama.cpp AMX, llama.cpp Q4_0 repack, KleidiAI). The harness tests skip when `clang++` (or `clang` for the
+KleidiAI one) is missing, and the AMX one also skips without a SIMDe checkout
+(set `SIMDE_DIR`, or run `tools/verify_llamacpp.py` once to clone it). The native packer tests skip when
+`tyle._amxpack` is not built.
+
+`python tools/mutation_check.py` checks the tests themselves. It applies 48 small bugs one at a time to a
+scratch copy of the Python sources and reports any the suite fails to catch. It exits 1 if a mutation
+survives or no longer applies. It does not mutate the C++ packer.
 
 ## Install
 
