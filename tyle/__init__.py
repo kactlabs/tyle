@@ -12,7 +12,8 @@ from .kleidiai import (
     q4_0_kleidiai_view, sme2_nr,
 )
 from .kleidiai_q8 import (
-    make_q8_0_kleidiai_tensor, pack_q8_0_kleidiai, pack_qsi8cx, q8_0_kleidiai_view, q8_packed_size, q8_recipe,
+    dequantize_q6_K, make_q6_K_kleidiai_tensor, make_q8_0_kleidiai_tensor, pack_q6_K_kleidiai, pack_q8_0_kleidiai,
+    pack_qsi8cx, q6_K_kleidiai_view, q8_0_kleidiai_view, q8_packed_size, q8_recipe, requantize_q6_K_per_channel,
     requantize_q8_0_per_channel,
 )
 from .lut import LutParams, lut_params, lut_view, make_lut_tensors, pack_lut_weights
@@ -33,6 +34,8 @@ __all__ = [
     "q4_0_kleidiai_sme2_view", "sme2_nr",
     "make_q8_0_kleidiai_tensor", "pack_q8_0_kleidiai", "pack_qsi8cx", "q8_0_kleidiai_view", "q8_packed_size",
     "q8_recipe", "requantize_q8_0_per_channel",
+    "dequantize_q6_K", "make_q6_K_kleidiai_tensor", "pack_q6_K_kleidiai", "q6_K_kleidiai_view",
+    "requantize_q6_K_per_channel",
     "LutParams", "lut_params", "lut_view", "make_lut_tensors", "pack_lut_weights",
     "constants", "load", "write", "TyleFormatError",
     "NumaShard", "ScheduleEntry", "Tensor", "TyleFile", "Typed",

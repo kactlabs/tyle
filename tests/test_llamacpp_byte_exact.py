@@ -49,11 +49,13 @@ class ByteExactTests(unittest.TestCase):
         result = run_harness("verify_kleidiai_q8.py")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ALL MATCH", result.stdout)
-        self.assertIn("ok   requantize", result.stdout)
-        for recipe in ("dotprod", "i8mm", "sve"):
-            self.assertIn(f"ok   pack {recipe}", result.stdout)
-        for svl in (128, 256, 512, 1024, 2048):
-            self.assertIn(f"ok   pack sme SVL={svl:4d}", result.stdout)
+        self.assertIn("ok   dequantize q6_K", result.stdout)
+        for source in ("q8_0", "q6_K"):
+            self.assertIn(f"ok   requantize {source}", result.stdout)
+            for recipe in ("dotprod", "i8mm", "sve"):
+                self.assertIn(f"ok   pack {source} {recipe}", result.stdout)
+            for svl in (128, 256, 512, 1024, 2048):
+                self.assertIn(f"ok   pack {source} sme SVL={svl:4d}", result.stdout)
 
     @unittest.skipUnless(
         os.environ.get("SIMDE_DIR") or (ROOT / "build" / "simde").exists(),

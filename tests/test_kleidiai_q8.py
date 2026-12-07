@@ -37,22 +37,68 @@ def lround(x):
 def reference_requantize(blocks):
     """Scalar port of the Q8_0 loop in llama.cpp's KleidiAI repack, with float32 arithmetic."""
     n, kb, _ = blocks.shape
-    qdata = np.zeros((n, kb * QK8_0), dtype=np.int8)
-    scales = np.zeros(n, dtype=np.float32)
     f32 = np.float32
+    values = np.zeros((n, kb * QK8_0), dtype=np.float32)
     for row in range(n):
-        values = []
         for b in range(kb):
             d = f32(blocks[row, b, :2].copy().view("<f2")[0])
-            for q in blocks[row, b, 2:].view(np.int8):
-                values.append(d * f32(q))
+            for i, q in enumerate(blocks[row, b, 2:].view(np.int8)):
+                values[row, b * QK8_0 + i] = d * f32(q)
+    return reference_requantize_values(values)
+
+
+def reference_dequantize_q6_K(blocks):
+    """Scalar port of ggml dequantize_row_q6_K with float32 arithmetic. blocks: uint8 (n, kb, 210)."""
+    n, kb, _ = blocks.shape
+    f32 = np.float32
+    y = np.zeros((n, kb * 256), dtype=np.float32)
+    for row in range(n):
+        for b in range(kb):
+            blk = blocks[row, b]
+            ql, qh = blk[:128], blk[128:192]
+            sc = blk[192:208].view(np.int8)
+            d = f32(blk[208:210].copy().view("<f2")[0])
+            for half in range(2):
+                for l in range(32):
+                    is_ = l // 16
+                    lo, hi, h = int(ql[64 * half + l]), int(ql[64 * half + l + 32]), int(qh[32 * half + l])
+                    q1 = ((lo & 0xF) | (((h >> 0) & 3) << 4)) - 32
+                    q2 = ((hi & 0xF) | (((h >> 2) & 3) << 4)) - 32
+                    q3 = ((lo >> 4) | (((h >> 4) & 3) << 4)) - 32
+                    q4 = ((hi >> 4) | (((h >> 6) & 3) << 4)) - 32
+                    s = sc[8 * half :]
+                    idx = b * 256 + half * 128 + l
+                    y[row, idx + 0] = d * f32(s[is_ + 0]) * f32(q1)
+                    y[row, idx + 32] = d * f32(s[is_ + 2]) * f32(q2)
+                    y[row, idx + 64] = d * f32(s[is_ + 4]) * f32(q3)
+                    y[row, idx + 96] = d * f32(s[is_ + 6]) * f32(q4)
+    return y
+
+
+def random_q6_K_blocks(n, kb, seed=0):
+    rng = np.random.default_rng(seed)
+    raw = np.empty((n, kb, 210), dtype=np.uint8)
+    raw[..., :192] = rng.integers(0, 256, size=(n, kb, 192), dtype=np.uint8)
+    raw[..., 192:208] = rng.integers(-128, 128, size=(n, kb, 16), dtype=np.int8).view(np.uint8)
+    d = (rng.uniform(0.0005, 0.5, size=(n, kb)) * rng.choice([-1.0, 1.0], size=(n, kb))).astype("<f2")
+    raw[..., 208:210] = d.view(np.uint8).reshape(n, kb, 2)
+    return raw
+
+
+def reference_requantize_values(values):
+    """The per-row int8 step of llama.cpp's KleidiAI repack on float32 values (n, k), scalar."""
+    n, k = values.shape
+    f32 = np.float32
+    qdata = np.zeros((n, k), dtype=np.int8)
+    scales = np.zeros(n, dtype=np.float32)
+    for row in range(n):
         max_abs = f32(0)
-        for v in values:
+        for v in values[row]:
             max_abs = max(max_abs, abs(v))
         scale = max_abs / f32(127) if max_abs > 0 else f32(0)
         scales[row] = scale
         inv = f32(1) / scale if scale > 0 else f32(0)
-        for i, v in enumerate(values):
+        for i, v in enumerate(values[row]):
             q = lround(float(v * inv)) if scale > 0 else 0
             qdata[row, i] = max(-127, min(127, q))
     return qdata, scales
@@ -311,3 +357,90 @@ class TensorTests(TmpDirTestCase):
         tensor.extras["kleidiai.pack_function"] = "other"
         with self.assertRaisesRegex(ValueError, "packed with other"):
             tyle.q8_0_kleidiai_view(tensor)
+
+
+class Q6KTests(unittest.TestCase):
+    def test_dequantize_matches_scalar_reference(self):
+        for n, kb in ((1, 1), (3, 2), (5, 3)):
+            blocks = random_q6_K_blocks(n, kb, seed=n * 7 + kb)
+            got = tyle.dequantize_q6_K(blocks, n, kb * 256)
+            want = reference_dequantize_q6_K(blocks)
+            np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+
+    def test_dequantize_hand_computed_weights(self):
+        blk = np.zeros((1, 1, 210), dtype=np.uint8)
+        blk[0, 0, 208:210] = np.array([2.0], dtype="<f2").view(np.uint8)  # d = 2
+        blk[0, 0, 192:208] = np.arange(1, 17, dtype=np.int8).view(np.uint8)  # scales 1..16
+        blk[0, 0, 0] = 0x05  # weight 0: low nibble 5
+        blk[0, 0, 128] = 0b00000010  # qh[0] bits 0-1 = 2 -> q1 = (5 | 2 << 4) - 32 = 5
+        blk[0, 0, 32] = 0xA0  # weight 32 low nibble 0, weight 96 high nibble 0xA
+        blk[0, 0, 128] |= 0b11000000  # qh[0] bits 6-7 = 3 -> weight 96 = (0xA | 3 << 4) - 32 = 26
+        y = tyle.dequantize_q6_K(blk, 1, 256)[0]
+        self.assertEqual(float(y[0]), 2.0 * 1 * 5)  # d * scale[0] * q1
+        self.assertEqual(float(y[96]), 2.0 * 7 * 26)  # d * scale[6] * q4, is = 0 so scale index 6
+        self.assertEqual(float(y[1]), 2.0 * 1 * -32)  # untouched weight: q = 0 - 32
+
+    def test_dequantize_scale_index_changes_every_16_weights(self):
+        blk = np.zeros((1, 1, 210), dtype=np.uint8)
+        blk[0, 0, 208:210] = np.array([1.0], dtype="<f2").view(np.uint8)
+        blk[0, 0, 192:208] = np.arange(1, 17, dtype=np.int8).view(np.uint8)
+        y = tyle.dequantize_q6_K(blk, 1, 256)[0]  # every q is -32, so y = scale * -32
+        self.assertEqual(float(y[0]), -32.0 * 1)  # l = 0..15 use scale 0
+        self.assertEqual(float(y[16]), -32.0 * 2)  # l = 16..31 use scale 1
+        self.assertEqual(float(y[128]), -32.0 * 9)  # second half starts at scale 8
+
+    def test_requantize_matches_scalar_reference(self):
+        blocks = random_q6_K_blocks(4, 2, seed=3)
+        q, s = tyle.requantize_q6_K_per_channel(blocks, 4, 512)
+        want_q, want_s = reference_requantize_values(reference_dequantize_q6_K(blocks))
+        np.testing.assert_array_equal(q, want_q)
+        np.testing.assert_array_equal(s.view(np.uint32), want_s.view(np.uint32))
+
+    def test_pack_equals_requantize_then_pack(self):
+        blocks = random_q6_K_blocks(6, 1, seed=4)
+        q, s = tyle.requantize_q6_K_per_channel(blocks, 6, 256)
+        np.testing.assert_array_equal(
+            tyle.pack_q6_K_kleidiai(blocks, 6, 256, "dotprod"), tyle.pack_qsi8cx(q, s, tyle.q8_recipe("dotprod"))
+        )
+
+    def test_accepts_bytes(self):
+        blocks = random_q6_K_blocks(3, 1, seed=5)
+        np.testing.assert_array_equal(
+            tyle.pack_q6_K_kleidiai(blocks.tobytes(), 3, 256, "i8mm"), tyle.pack_q6_K_kleidiai(blocks, 3, 256, "i8mm")
+        )
+
+    def test_rejects_bad_inputs(self):
+        with self.assertRaisesRegex(ValueError, "multiple"):
+            tyle.dequantize_q6_K(b"\0" * 210, 1, 128)
+        with self.assertRaisesRegex(ValueError, "need"):
+            tyle.dequantize_q6_K(b"\0" * 209, 1, 256)
+        with self.assertRaises(ValueError):
+            tyle.dequantize_q6_K(b"", 0, 256)
+
+    def test_sme_view_checks_the_svl(self):
+        tensor = tyle.make_q6_K_kleidiai_tensor("w", random_q6_K_blocks(4, 1), 4, 256, "sme", 256)
+        self.assertEqual(tensor.extras["kleidiai.svl_bits"], 256)
+        with self.assertRaisesRegex(ValueError, "SVL 256 bits, this CPU has 512"):
+            tyle.q6_K_kleidiai_view(tensor, expected_svl_bits=512)
+        self.assertEqual(tyle.q6_K_kleidiai_view(tensor, expected_svl_bits=256).shape, (1, 32 * (256 + 12)))
+
+
+class Q6KTensorTests(TmpDirTestCase):
+    def test_roundtrip(self):
+        blocks = random_q6_K_blocks(6, 1, seed=6)
+        tensor = tyle.make_q6_K_kleidiai_tensor("w", blocks, 6, 256, "i8mm")
+        t = self.write_and_load([tensor]).tensor("w")
+        self.assertEqual((t.encoding, t.quant_bits, t.dims), (C.ENC_GROUPWISE, 8, (6, 256)))
+        self.assertEqual(t.extras["kleidiai.source_quant"], "q6_K")
+        self.assertEqual(t.extras["kleidiai.requantization"], "per_channel_max_abs_127")
+        view = tyle.q6_K_kleidiai_view(t)
+        self.assertEqual(view.shape, (2, 4 * (256 + 12)))
+        np.testing.assert_array_equal(view, tyle.pack_q6_K_kleidiai(blocks, 6, 256, "i8mm"))
+
+    def test_q8_0_and_q6_K_views_reject_each_other(self):
+        q6 = tyle.make_q6_K_kleidiai_tensor("w", random_q6_K_blocks(4, 1), 4, 256, "dotprod")
+        q8 = tyle.make_q8_0_kleidiai_tensor("w", random_blocks(4, 1), 4, 32, "dotprod")
+        with self.assertRaisesRegex(ValueError, "not a KleidiAI Q8_0"):
+            tyle.q8_0_kleidiai_view(q6)
+        with self.assertRaisesRegex(ValueError, "not a KleidiAI Q6_K"):
+            tyle.q6_K_kleidiai_view(q8)

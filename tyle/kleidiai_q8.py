@@ -1,11 +1,13 @@
-"""KleidiAI Q8_0 weight packing for Arm CPUs, spec §4.2 (SIMD_BLOCKED).
+"""KleidiAI Q8_0 and Q6_K weight packing for Arm CPUs, spec §4.2 (SIMD_BLOCKED).
 
-Port of what llama.cpp does for Q8_0 weights before calling its KleidiAI kernels:
+Port of what llama.cpp does for Q8_0 and Q6_K weights before calling its KleidiAI int8 kernels:
 
 1. Requantize (lossy). KleidiAI's Q8 kernels take one scale per output row, but ggml Q8_0 has one scale per
-   32 weights. llama.cpp (`kleidiai.cpp`, `repack`) dequantizes each row, takes `scale = max|value| / 127`
-   over the whole row and re-rounds every value to int8 in [-127, 127]. `requantize_q8_0_per_channel`
-   reproduces this in float32, so the result differs from the Q8_0 source whenever block scales differ.
+   32 weights and Q6_K has 6-bit values with 16 sub-block scales. llama.cpp (`kleidiai.cpp`, `repack`)
+   dequantizes each row to float32 (Q8_0: `d * q`; Q6_K: ggml `dequantize_row_q6_K`), takes
+   `scale = max|value| / 127` over the whole row and re-rounds every value to int8 in [-127, 127].
+   `requantize_q8_0_per_channel` and `requantize_q6_K_per_channel` reproduce this in float32, so the result
+   differs from the source whenever block scales differ. Q6_K data also grows from 6 to 8 bits per weight.
 2. Pack. `kai_run_rhs_pack_nxk_qsi8cxp_qsi8cx_neon` (KleidiAI v1.32.0) with `sr=1` and `lhs_zero_point=1`.
    `pack_qsi8cx` reproduces it. For each group of `nr` rows the packed bytes are
 
@@ -38,6 +40,8 @@ from .types import Tensor
 
 QK8_0 = 32
 BLOCK_BYTES = 34  # fp16 d + 32 int8
+QK_K = 256
+Q6_K_BLOCK_BYTES = 210  # 128 B low nibbles + 64 B high bits + 16 int8 scales + fp16 d
 PACK_FUNCTION = "kai_run_rhs_pack_nxk_qsi8cxp_qsi8cx_neon"
 LHS_ZERO_POINT = 1
 SR = 1
@@ -91,7 +95,48 @@ def requantize_q8_0_per_channel(blocks, n: int, k: int) -> Tuple[np.ndarray, np.
     d = np.ascontiguousarray(raw[..., :2]).view("<f2").reshape(n, kb).astype(np.float32)
     qs = np.ascontiguousarray(raw[..., 2:]).view(np.int8).reshape(n, kb, QK8_0)
     value = (d[..., None] * qs.astype(np.float32)).reshape(n, k)  # float32, as `d * (float) qs`
+    return _requantize_rows(value)
 
+
+def dequantize_q6_K(blocks, n: int, k: int) -> np.ndarray:
+    """ggml `dequantize_row_q6_K` for N rows of K/256 block_q6_K (210 bytes each). Returns float32 (N, K)."""
+    if n <= 0 or k <= 0 or k % QK_K:
+        raise ValueError(f"(N, K)=({n}, {k}) must be positive, with K a multiple of {QK_K}")
+    kb = k // QK_K
+    raw = np.frombuffer(blocks, dtype=np.uint8) if not isinstance(blocks, np.ndarray) else blocks.reshape(-1).view(np.uint8)
+    if raw.size != n * kb * Q6_K_BLOCK_BYTES:
+        raise ValueError(f"q6_K blocks for (N, K)=({n}, {k}) need {n * kb * Q6_K_BLOCK_BYTES} bytes, got {raw.size}")
+    raw = raw.reshape(n, kb, Q6_K_BLOCK_BYTES)
+    ql = raw[..., :128].reshape(n, kb, 2, 64)  # two halves of 128 weights
+    qh = raw[..., 128:192].reshape(n, kb, 2, 32)
+    sc = np.ascontiguousarray(raw[..., 192:208]).view(np.int8).reshape(n, kb, 2, 8).astype(np.float32)
+    d = np.ascontiguousarray(raw[..., 208:210]).view("<f2").reshape(n, kb).astype(np.float32)
+
+    lo, hi = ql[..., :32], ql[..., 32:]  # ql[l] and ql[l + 32]
+    q = np.stack(
+        [
+            (lo & 0xF) | (((qh >> 0) & 3) << 4),
+            (hi & 0xF) | (((qh >> 2) & 3) << 4),
+            (lo >> 4) | (((qh >> 4) & 3) << 4),
+            (hi >> 4) | (((qh >> 6) & 3) << 4),
+        ],
+        axis=-2,
+    ).astype(np.int8) - np.int8(32)  # (n, kb, 2, 4, 32): the four 32-weight groups of each half
+    is_ = np.arange(32) // 16  # scale index within a group of 32
+    scale_idx = (np.arange(4) * 2)[:, None] + is_[None, :]  # (4, 32): is + 0, 2, 4, 6
+    s = sc[:, :, :, scale_idx]  # (n, kb, 2, 4, 32)
+    y = (d[:, :, None, None, None] * s) * q.astype(np.float32)  # float32, as `d * sc * q`
+    return y.reshape(n, k)
+
+
+def requantize_q6_K_per_channel(blocks, n: int, k: int) -> Tuple[np.ndarray, np.ndarray]:
+    """llama.cpp's Q6_K to per-row int8 conversion for KleidiAI: dequantize, then the same step as Q8_0."""
+    return _requantize_rows(dequantize_q6_K(blocks, n, k))
+
+
+def _requantize_rows(value: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-row int8 requantization of float32 values (N, K), as llama.cpp does for Q8_0 and Q6_K."""
+    n, k = value.shape
     max_abs = np.abs(value).max(axis=1)
     scales = np.where(max_abs > 0, max_abs / np.float32(127.0), np.float32(0.0)).astype(np.float32)
     inv = np.zeros(n, dtype=np.float32)
@@ -153,6 +198,13 @@ def pack_q8_0_kleidiai(blocks, n: int, k: int, recipe: str, svl_bits: Optional[i
     return pack_qsi8cx(qdata, scales, r)
 
 
+def pack_q6_K_kleidiai(blocks, n: int, k: int, recipe: str, svl_bits: Optional[int] = None) -> np.ndarray:
+    """Dequantize raw ggml Q6_K blocks, requantize to per-row int8 and pack, exactly as llama.cpp does."""
+    r = q8_recipe(recipe, svl_bits)
+    qdata, scales = requantize_q6_K_per_channel(blocks, n, k)
+    return pack_qsi8cx(qdata, scales, r)
+
+
 def make_q8_0_kleidiai_tensor(
     name: str,
     blocks,
@@ -169,8 +221,34 @@ def make_q8_0_kleidiai_tensor(
     """
     r = q8_recipe(recipe, svl_bits)
     packed = pack_q8_0_kleidiai(blocks, n, k, recipe, svl_bits)
+    return _make_tensor(name, packed, n, k, r, recipe, "q8_0", exec_order_index, gpu_offload_score)
+
+
+def make_q6_K_kleidiai_tensor(
+    name: str,
+    blocks,
+    n: int,
+    k: int,
+    recipe: str,
+    svl_bits: Optional[int] = None,
+    exec_order_index: int = 0,
+    gpu_offload_score: int = 0,
+) -> Tensor:
+    """Build a TYLE tensor holding KleidiAI-packed Q6_K weights. `dims` is the logical (N, K).
+
+    The stored values are per-row int8, not 6-bit: the tensor is larger than the Q6_K source and NOT lossless.
+    """
+    r = q8_recipe(recipe, svl_bits)
+    packed = pack_q6_K_kleidiai(blocks, n, k, recipe, svl_bits)
+    return _make_tensor(name, packed, n, k, r, recipe, "q6_K", exec_order_index, gpu_offload_score)
+
+
+def _make_tensor(
+    name: str, packed: np.ndarray, n: int, k: int, r: Q8Recipe, recipe: str, source_quant: str,
+    exec_order_index: int, gpu_offload_score: int,
+) -> Tensor:
     extras = {
-        "kleidiai.source_quant": "q8_0",
+        "kleidiai.source_quant": source_quant,
         "kleidiai.version": KLEIDIAI_VERSION,
         "kleidiai.pack_function": PACK_FUNCTION,
         "kleidiai.recipe": recipe,
@@ -198,8 +276,19 @@ def q8_0_kleidiai_view(
     For the "sme" recipe `expected_svl_bits` is the streaming vector length of the running CPU, and a different
     stored value is rejected. A different KleidiAI version is rejected for every recipe.
     """
-    if t.encoding != C.ENC_GROUPWISE or t.extras.get("kleidiai.source_quant") != "q8_0":
-        raise ValueError(f"tensor {t.name!r} is not a KleidiAI Q8_0 tensor")
+    return _view(t, "q8_0", "Q8_0", expected_svl_bits, expected_version)
+
+
+def q6_K_kleidiai_view(
+    t: Tensor, expected_svl_bits: Optional[int] = None, expected_version: str = KLEIDIAI_VERSION
+) -> np.ndarray:
+    """Reshape a loaded KleidiAI Q6_K tensor to (ceil(N/nr), nr * (K + 12)), zero-copy. Checks as for Q8_0."""
+    return _view(t, "q6_K", "Q6_K", expected_svl_bits, expected_version)
+
+
+def _view(t: Tensor, source_quant: str, label: str, expected_svl_bits: Optional[int], expected_version: str) -> np.ndarray:
+    if t.encoding != C.ENC_GROUPWISE or t.extras.get("kleidiai.source_quant") != source_quant:
+        raise ValueError(f"tensor {t.name!r} is not a KleidiAI {label} tensor")
     if t.extras.get("kleidiai.pack_function") != PACK_FUNCTION:
         raise ValueError(f"tensor {t.name!r} was packed with {t.extras.get('kleidiai.pack_function')}, not {PACK_FUNCTION}")
     stored_version = t.extras.get("kleidiai.version")
