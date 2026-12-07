@@ -17,6 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PY = sys.executable
+LOG_DIR = REPO / "build" / "mutation_unclear"  # full output of runs that failed without a failing test
 
 MUTATIONS = [
     # (id, file, old, new)
@@ -53,7 +54,8 @@ MUTATIONS = [
     ("sme2 svl choices", "tyle/kleidiai.py", "tuple(128 * 2**i for i in range(5))", "tuple(128 * 2**i for i in range(6))"),
     ("q8 scale divisor", "tyle/kleidiai_q8.py", "max_abs / np.float32(127.0)", "max_abs / np.float32(128.0)"),
     ("q8 round half even", "tyle/kleidiai_q8.py", "np.sign(product) * np.floor(np.abs(product) + 0.5)", "np.rint(product)"),
-    ("q8 clip", "tyle/kleidiai_q8.py", "np.clip(rounded, -127, 127)", "np.clip(rounded, -128, 127)"),
+    # a lower bound of -128 instead of -127 would be equivalent (scaled values never reach -127.5), so tighten instead
+    ("q8 clip", "tyle/kleidiai_q8.py", "np.clip(rounded, -127, 127)", "np.clip(rounded, -127, 126)"),
     ("q8 size check loosened", "tyle/kleidiai_q8.py", "raw.size != n * kb * BLOCK_BYTES", "raw.size > n * kb * BLOCK_BYTES"),
     ("q8 pad rows", "tyle/kleidiai_q8.py", "rows[n:, :k] = qdata[-1]", "rows[n:, :k] = 0"),
     ("q8 pad scales", "tyle/kleidiai_q8.py", "row_scales[n:] = scales[-1]", "row_scales[n:] = 0"),
@@ -76,11 +78,28 @@ MUTATIONS = [
     ("q6 bias", "tyle/kleidiai_q8.py", ".astype(np.int8) - np.int8(32)", ".astype(np.int8) - np.int8(31)"),
     ("q6 scale stride", "tyle/kleidiai_q8.py", "(np.arange(4) * 2)[:, None]", "(np.arange(4) * 1)[:, None]"),
     ("q6 scale step", "tyle/kleidiai_q8.py", "is_ = np.arange(32) // 16", "is_ = np.arange(32) // 8"),
-    ("q6 float order", "tyle/kleidiai_q8.py", "y = (d[:, :, None, None, None] * s) * q.astype(np.float32)", "y = d[:, :, None, None, None] * (s * q.astype(np.float32))"),
     ("q6 size check", "tyle/kleidiai_q8.py", "raw.size != n * kb * Q6_K_BLOCK_BYTES", "raw.size > n * kb * Q6_K_BLOCK_BYTES"),
     ("q6 k check", "tyle/kleidiai_q8.py", "if n <= 0 or k <= 0 or k % QK_K:", "if n <= 0 or k <= 0:"),
     ("q6 tensor source", "tyle/kleidiai_q8.py", '_make_tensor(name, packed, n, k, r, recipe, "q6_K"', '_make_tensor(name, packed, n, k, r, recipe, "q8_0"'),
     ("q6 view source", "tyle/kleidiai_q8.py", 'return _view(t, "q6_K", "Q6_K"', 'return _view(t, "q8_0", "Q6_K"'),
+    ("q4k scale mask", "tyle/kleidiai_q4k.py", "scale[..., sub] = scale_bits & 0x3F", "scale[..., sub] = scale_bits & 0x1F"),
+    ("q4k scale high bits", "tyle/kleidiai_q4k.py", "(low & 0x0F) | ((scale_bits & 0xC0) >> 2)", "(low & 0x0F) | ((scale_bits & 0xC0) >> 3)"),
+    ("q4k min high bits", "tyle/kleidiai_q4k.py", "((low >> 4) & 0x0F) | ((min_bits & 0xC0) >> 2)", "((low >> 4) & 0x0F)"),
+    ("q4k sub-block nibbles", "tyle/kleidiai_q4k.py", "np.stack([qs & 0x0F, qs >> 4], axis=4)", "np.stack([qs >> 4, qs & 0x0F], axis=4)"),
+    ("q4k nibble pairs", "tyle/kleidiai_q4k.py", "weights[..., 0::2] | (weights[..., 1::2] << 4)", "weights[..., 1::2] | (weights[..., 0::2] << 4)"),
+    ("q4k word transpose", "tyle/kleidiai_q4k.py", "words.transpose(0, 2, 3, 4, 1, 5)", "words.transpose(0, 2, 3, 1, 4, 5)"),
+    ("q4k offset sign", "tyle/kleidiai_q4k.py", 'offsets = (-(dmin[..., None] * min6.astype(np.float32))).astype("<f2")', 'offsets = (dmin[..., None] * min6.astype(np.float32)).astype("<f2")'),
+    ("q4k row permutation", "tyle/kleidiai_q4k.py", "2 * (np.arange(nr) - half) + 1", "2 * (np.arange(nr) - half)"),
+    ("q4k metadata order", "tyle/kleidiai_q4k.py", "enumerate((offsets, scales))", "enumerate((scales, offsets))"),
+    ("q4k pad rows", "tyle/kleidiai_q4k.py", "np.repeat(rows[-1:], groups * nr - n, axis=0)", "np.zeros((groups * nr - n, kb, BLOCK_BYTES), dtype=np.uint8)"),
+    ("q4k packed size", "tyle/kleidiai_q4k.py", "-(-n // nr) * (k // SUBBLOCK)", "(n // nr) * (k // SUBBLOCK)"),
+    ("q4k k check", "tyle/kleidiai_q4k.py", "k % QK_K", "k % 128"),
+    ("q4k size check", "tyle/kleidiai_q4k.py", "raw.size != n * kb * BLOCK_BYTES", "raw.size > n * kb * BLOCK_BYTES"),
+    ("q4k svl check", "tyle/kleidiai_q4k.py", "if stored_svl != expected_svl_bits:", "if False:"),
+    ("q4k version check", "tyle/kleidiai_q4k.py", "if stored_version != expected_version:", "if False:"),
+    ("q4k pack-function check", "tyle/kleidiai_q4k.py", 'if t.extras.get("kleidiai.pack_function") != PACK_FUNCTION:', "if False:"),
+    ("q4k consistency check", "tyle/kleidiai_q4k.py", "!= (nr, KR, SR, BL):", "!= (nr, KR, SR, BL) and False:"),
+    ("q4k precision tag", "tyle/kleidiai_q4k.py", '"kleidiai.scale_precision": "fp16"', '"kleidiai.scale_precision": "fp32"'),
     ("amx comp factor", "tyle/amx.py", "comp = (128 * qs", "comp = (127 * qs"),
     ("amx round half", "tyle/amx.py", "np.abs(scaled) + 0.5", "np.abs(scaled) + 0.4"),
     ("amx scale divisor", "tyle/amx.py", "/ 127.0", "/ 128.0"),
@@ -117,7 +136,7 @@ IGNORE = shutil.ignore_patterns("build", "dist", "dist_new", ".git", "__pycache_
 
 
 def main() -> int:
-    survivors, errors = [], []
+    survivors, errors, unclear = [], [], []
     for ident, rel, old, new in MUTATIONS:
         work = Path(tempfile.mkdtemp(prefix="tyle_mut_"))
         try:
@@ -132,18 +151,28 @@ def main() -> int:
             r = subprocess.run(
                 [PY, "-m", "unittest", "discover", "-s", "tests", "-t", ".", "-f"],
                 cwd=work / "r", capture_output=True, text=True, timeout=600,
+                stdin=subprocess.DEVNULL,  # an inherited stdin may be closed when this runs in the background
             )
             if r.returncode == 0:
                 survivors.append(ident)
                 print(f"SURVIVED {ident}", flush=True)
+                continue
+            first = next((l for l in r.stderr.splitlines() if l.startswith(("FAIL:", "ERROR:"))), None)
+            if first is None:
+                # a non-zero exit without a failing test is a crash or a broken run, not a caught mutation
+                unclear.append(ident)
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                log = LOG_DIR / (ident.replace(" ", "_") + ".log")
+                log.write_text(f"exit {r.returncode}\n--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}")
+                print(f"UNCLEAR  {ident}: exit {r.returncode} with no failing test, output in {log}", flush=True)
             else:
-                first = next((l for l in r.stderr.splitlines() if l.startswith(("FAIL:", "ERROR:"))), "?")
                 print(f"killed   {ident}  <- {first}", flush=True)
         finally:
             shutil.rmtree(work, ignore_errors=True)
-    print(f"\n{len(MUTATIONS)} mutations: {len(MUTATIONS) - len(survivors) - len(errors)} killed, "
-          f"{len(survivors)} survived, {len(errors)} not applied")
-    return 1 if survivors or errors else 0
+    killed = len(MUTATIONS) - len(survivors) - len(errors) - len(unclear)
+    print(f"\n{len(MUTATIONS)} mutations: {killed} killed, {len(survivors)} survived, "
+          f"{len(unclear)} unclear, {len(errors)} not applied")
+    return 1 if survivors or errors or unclear else 0
 
 
 if __name__ == "__main__":

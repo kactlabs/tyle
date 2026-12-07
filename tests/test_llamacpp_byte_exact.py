@@ -57,6 +57,17 @@ class ByteExactTests(unittest.TestCase):
             for svl in (128, 256, 512, 1024, 2048):
                 self.assertIn(f"ok   pack {source} sme SVL={svl:4d}", result.stdout)
 
+    @unittest.skipIf(shutil.which(os.environ.get("CC", "clang")) is None, "C compiler not found")
+    def test_kleidiai_q4_k_packing_matches_llama_cpp_and_kleidiai(self):
+        result = run_harness("verify_kleidiai_q4_k.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ALL MATCH", result.stdout)
+        if platform.machine().lower() in ("arm64", "aarch64"):  # the pack routine only builds on AArch64
+            for svl in (128, 256, 512, 1024, 2048):
+                self.assertIn(f"ok   q4_k SVL={svl:4d}", result.stdout)
+        else:
+            self.assertIn("skip q4_k", result.stdout)
+
     @unittest.skipUnless(
         os.environ.get("SIMDE_DIR") or (ROOT / "build" / "simde").exists(),
         "needs a SIMDe checkout: set SIMDE_DIR or run tools/verify_llamacpp.py once to clone it",

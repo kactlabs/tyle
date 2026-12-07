@@ -100,6 +100,24 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
     `dequantize_row_q6_K` cut verbatim from `tyle/src/ggml_quants_ref.c` (llama.cpp `ggml-quants.c`, same
     commit) on float32 bits, the requantization against llama.cpp's loop, and the packing against KleidiAI.
     Result: all match.
+15. **KleidiAI Q4_K (§4.2):** `tyle.pack_q4_K_kleidiai(blocks, n, k, svl_bits)` reproduces llama.cpp's
+    `q4_k_rhs_pack`, which calls KleidiAI v1.32.0 `kai_matmul_pack_rhs_nxk_qai4c32p16vsx4s1s0sf16_qai4c32k256sf16s32s0_sme`
+    (`bl=32`). Only SME2 kernels exist for Q4_K, so the layout depends on the streaming vector length
+    (`nr = SVL/8` rows per panel). For each panel and each 32-weight sub-block it stores the 4-bit weights as
+    nibble pairs interleaved across rows, then `nr` fp16 offsets (`-dmin * min6`) and `nr` fp16 scales
+    (`d * scale6`), both with the first half of the rows in even slots and the second half in odd slots. The
+    weights are unchanged, but the scales and offsets are products rounded to fp16, so the result is **not
+    bit-exact to the Q4_K source**. Missing rows repeat the last row.
+    `tyle.make_q4_K_kleidiai_tensor` and `tyle.q4_K_kleidiai_view(t, expected_svl_bits)` follow the SME2 Q4_0
+    pattern: the SVL and the KleidiAI version are stored and checked.
+16. **Byte-exact check of Q4_K (§4.2):** `tools/verify_kleidiai_q4_k.py` cuts llama.cpp's
+    `q4_k_rhs_get_packed_size` and `q4_k_rhs_pack` verbatim out of `tyle/src/kleidiai_kernels_llamacpp_ref.cpp`
+    (llama.cpp `ggml-cpu/kleidiai/kernels.cpp`, commit `56354d960f6da37d0de1d52f3cc5254b24298423`) and runs
+    them on top of KleidiAI's unchanged pack routine. That routine is plain C with NEON intrinsics; it reads
+    the vector length through a function KleidiAI writes in assembly, so the harness supplies its own, and any
+    AArch64 machine can check SVL 128 to 2048 bits without SME hardware. Bytes, packed size and `nr` match for
+    every case, including N that is not a multiple of `nr`. It builds only on AArch64 and is skipped
+    elsewhere. No SME2 micro-kernel has run.
 
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
@@ -112,9 +130,10 @@ Order in which TYLE pre-bakes llama.cpp repack paths:
 2. **aarch64 Q4_0:** done (items 6 and 7 above). The byte check runs natively. Still to do: run it on real
    NEON i8mm / dotprod and AVX2 hardware with a kernel consuming the output.
 3. **KleidiAI:** done for Q4_0 on NEON dotprod, NEON i8mm, SVE i8mm and SME2 (items 8 to 11 above) and for Q8_0
-   on NEON dotprod, NEON i8mm, SVE and SME/SME2 (items 12 and 13), plus Q6_K through the same int8 path (item
-   14); the KleidiAI version is stored with each tensor, and SME tensors also store the SVL. Still to do:
-   KleidiAI's Q4_K path, and the non-SME2 SME kernels for Q4_0 if llama.cpp adds them.
+   on NEON dotprod, NEON i8mm, SVE and SME/SME2 (items 12 and 13), Q6_K through the same int8 path (item 14),
+   and Q4_K on SME2 (items 15 and 16); the KleidiAI version is stored with each tensor, and SME tensors also
+   store the SVL. Still to do: the non-SME2 SME kernels for Q4_0 if llama.cpp adds them, and running any of
+   these layouts through a real KleidiAI micro-kernel.
 4. **RISC-V:** last, until there is hardware and demand.
 
 ### Not Yet
@@ -202,15 +221,16 @@ tiles = tyle.amx_view(tyle.load("model.tyle").tensor("blk.0.ffn_up"))
 ```
 
 The tests use only the standard library `unittest`. They cover the container (header, metadata, alignment,
-schedule, NUMA), the LUT, AMX, interleaved Q4_0 and KleidiAI packers, and the four byte-exact harnesses
-(llama.cpp AMX, llama.cpp Q4_0 repack, KleidiAI Q4_0, KleidiAI Q8_0). The harness tests skip when `clang++` (or `clang` for the
+schedule, NUMA), the LUT, AMX, interleaved Q4_0 and KleidiAI packers, and the five byte-exact harnesses
+(llama.cpp AMX, llama.cpp Q4_0 repack, KleidiAI Q4_0, KleidiAI Q8_0 and Q6_K, KleidiAI Q4_K). The harness tests skip when `clang++` (or `clang` for the
 KleidiAI one) is missing, and the AMX one also skips without a SIMDe checkout
 (set `SIMDE_DIR`, or run `tools/verify_llamacpp.py` once to clone it). The native packer tests skip when
 `tyle._amxpack` is not built.
 
-`python tools/mutation_check.py` checks the tests themselves. It applies 91 small bugs one at a time to a
-scratch copy of the Python sources and reports any the suite fails to catch. It exits 1 if a mutation
-survives or no longer applies. It does not mutate the C++ packer.
+`python tools/mutation_check.py` checks the tests themselves. It applies 108 small bugs one at a time to a
+scratch copy of the Python sources and reports any the suite fails to catch. A mutation only counts as killed
+when a named test fails; a run that exits non-zero without one (a crash) is reported as unclear, with its full
+output in `build/mutation_unclear/`. It exits 1 if a mutation survives, is unclear, or no longer applies. It does not mutate the C++ packer.
 
 ## Install
 
