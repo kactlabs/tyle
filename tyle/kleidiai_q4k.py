@@ -24,6 +24,7 @@ import numpy as np
 
 from . import constants as C
 from .kleidiai import KLEIDIAI_VERSION, sme2_nr
+from .layout import layout_extras
 from .types import Tensor
 
 QK_K = 256
@@ -135,6 +136,10 @@ def make_q4_K_kleidiai_tensor(
             "kleidiai.bl": BL,
             "kleidiai.scale_precision": "fp16",
             "kleidiai.padding_rows": "repeat_last",
+            # one sub-block panel = nr rows x 32 columns: weights, then fp16 offsets, then fp16 scales
+            **layout_extras("subblock_panel", [
+                ("weights", nr * SUBBLOCK_QUANT_BYTES_PER_ROW), ("offsets", nr * 2), ("scales", nr * 2),
+            ]),
         },
     )
 

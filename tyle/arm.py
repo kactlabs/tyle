@@ -21,6 +21,7 @@ from typing import Dict, Tuple
 import numpy as np
 
 from . import constants as C
+from .layout import layout_extras
 from .types import Tensor
 
 QK4_0 = 32
@@ -92,8 +93,14 @@ def make_q4_0_interleaved_tensor(
             "q4_0i.rows": rows,
             "q4_0i.interleave": inter,
             "q4_0i.xor_mask": XOR_MASK,
+            **block_layout_extras(rows),
         },
     )
+
+
+def block_layout_extras(rows: int):
+    """Layout descriptor of one interleaved block: R fp16 scales, then R * 16 quant bytes."""
+    return layout_extras("block", [("d", 2 * rows), ("weights", QS_BYTES * rows)])
 
 
 def q4_0_interleaved_view(t: Tensor) -> np.ndarray:

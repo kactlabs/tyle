@@ -36,6 +36,7 @@ import numpy as np
 
 from . import constants as C
 from .kleidiai import KLEIDIAI_VERSION, sme2_nr
+from .layout import layout_extras
 from .types import Tensor
 
 QK8_0 = 32
@@ -258,6 +259,11 @@ def _make_tensor(
         "kleidiai.lhs_zero_point": LHS_ZERO_POINT,
         "kleidiai.requantization": "per_channel_max_abs_127",
         "kleidiai.padding_rows": "repeat_last",
+        # one panel = nr rows x K (K rounded up to 32): int8 weights, int32 row sums, float32 scales, float32 bias
+        **layout_extras("panel", [
+            ("weights", r.nr * (-(-k // 32) * 32)), ("sums", r.nr * SUM_BYTES),
+            ("scales", r.nr * SCALE_BYTES), ("bias", r.nr * BIAS_BYTES),
+        ]),
     }
     if r.svl_bits is not None:
         extras["kleidiai.svl_bits"] = r.svl_bits

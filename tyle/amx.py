@@ -17,6 +17,7 @@ from typing import Tuple
 import numpy as np
 
 from . import constants as C
+from .layout import layout_extras
 from .types import Tensor
 
 TILE_N = 16
@@ -89,6 +90,7 @@ def make_amx_q8_0_tensor(
             "amx.vnni_blk": VNNI_BLK,
             "amx.source_quant": "q8_0",
             "amx.has_compensation": True,
+            **layout_extras("tile", AMX_TILE_FIELDS["q8_0"]),
         },
     )
 
@@ -143,6 +145,7 @@ def make_amx_tensor(
             "amx.source_quant": quant,
             "amx.block_k": block_k,
             "amx.has_compensation": quant == "q8_0",
+            **layout_extras("tile", AMX_TILE_FIELDS[quant]),
         },
     )
 
@@ -162,6 +165,18 @@ def amx_view(t: Tensor) -> np.ndarray:
 
 
 _QUANT_BITS = {"q4_0": 4, "q4_1": 4, "q8_0": 8, "q4_K": 4, "q5_K": 5, "q6_K": 6, "iq4_xs": 4}
+
+# Fields of one {TILE_N rows x block_k columns} tile, from the packed_B layouts in tyle_pack.cpp (llama.cpp
+# mmq.cpp pack_B). Everything the kernel needs, including q8_0's s8s8 compensation, is inside the tile.
+AMX_TILE_FIELDS = {
+    "q4_0": [("weights", 256), ("d", 32)],
+    "q4_1": [("weights", 256), ("d", 32), ("m", 32)],
+    "q8_0": [("weights", 512), ("d", 32), ("compensation", 64)],
+    "q4_K": [("weights", 2048), ("scales", 128), ("mins", 128), ("d", 32), ("dmin", 32)],
+    "q5_K": [("weights", 2048), ("weights_high", 512), ("scales", 128), ("mins", 128), ("d", 32), ("dmin", 32)],
+    "q6_K": [("weights", 2048), ("weights_high", 1024), ("scales", 256), ("d", 32)],
+    "iq4_xs": [("weights", 2048), ("scales", 128), ("d", 32)],
+}
 
 
 def amx_q8_0_view(t: Tensor) -> np.ndarray:

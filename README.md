@@ -136,6 +136,23 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
     no auto-vectorization, and everything else with NEON only, because the M4 runs SVE instructions only in
     streaming mode. Needs an SME2 CPU; otherwise it prints a skip line. Not covered: the SME2 GEMM (m > 1)
     kernels, and the NEON/SVE KleidiAI kernels.
+18. **Layout descriptors, no fix-up at load (requirements A2):** every packer records where each field sits
+    inside one packed unit, in `layout.unit` (block, tile, panel or subblock_panel), `layout.unit_bytes` and
+    `layout.fields` (`"name:offset:size"` strings). The scales, mins, offsets, row sums and AMX q8_0
+    compensation all live inside the unit, so a loader never writes to tensor memory. `tyle.check_layout(t)`
+    proves the fields cover each unit exactly and the payload is a whole number of units, `tyle.layout_fields`
+    returns them, and `tyle.field_view(t, name)` gives a zero-copy view of one field across all units. Covered:
+    every AMX tile type (sizes equal llama.cpp's `get_tile_size`), the Q4_0 interleave and every KleidiAI
+    layout. LUT tensors keep their scales in a separate tensor and have no descriptor.
+19. **Zero-repack check on Apple M4 (requirements A2):** `tools/check_zero_repack.py` writes a 35 MiB model with
+    SME2 Q4_0, Q8_0, Q6_K and Q4_K tensors (K = 4096) and, in a fresh process, runs the SME2 kernels on the
+    tensors' own mmap addresses. vmmap shows the `model.tyle` mapping as `r--` with 0 dirty bytes (all 35 MiB
+    resident), every kernel pointer lies inside it, and the process footprint grows by about 0.1 MiB. A control
+    that maps the file copy-on-write and writes one byte per tensor shows up as 64 KiB dirty (four 16 KiB
+    pages), which shows the check can see a fix-up pass. For comparison, loading the same weights as raw ggml
+    blocks and repacking them into private buffers, as llama.cpp's CPU_REPACK buffer does, adds a 35 MiB copy
+    (61 MiB footprint with numpy's temporaries) and about 0.3 s of numpy repack time, against about 10 ms for
+    TYLE. Both paths give bit-identical outputs that match the exact kernel model.
 
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
@@ -164,7 +181,8 @@ Order in which TYLE pre-bakes llama.cpp repack paths:
 3. **GPU repack (§8, open item 5):** `gpu_offload_score` is stored, but the writer never sets
    `GPU_REPACK_HINT`. The single-layout vs dual-layout decision is open.
 4. **Alignment policy (open item 7):** tensor data starts on a 4096-byte page and tensors inside it are
-   64-byte aligned. There is no 2 MB huge-page or straddle-avoidance logic.
+   64-byte aligned. Apple silicon uses 16 KiB pages, so on the M4 a tensor can share its first and last page
+   with a neighbour. There is no 16 KiB, 2 MB huge-page or straddle-avoidance logic.
 5. **Versioning rules (open item 8):** the reader rejects a different major version only. Unknown
    `encoding` or `tile_layout` values are not handled.
 6. **Kernels (outside the format):** only the KleidiAI SME2 GEMV kernels have run on TYLE-packed weights
@@ -249,7 +267,7 @@ KleidiAI one) is missing, and the AMX one also skips without a SIMDe checkout
 (set `SIMDE_DIR`, or run `tools/verify_llamacpp.py` once to clone it). The native packer tests skip when
 `tyle._amxpack` is not built.
 
-`python tools/mutation_check.py` checks the tests themselves. It applies 108 small bugs one at a time to a
+`python tools/mutation_check.py` checks the tests themselves. It applies 121 small bugs one at a time to a
 scratch copy of the Python sources and reports any the suite fails to catch. A mutation only counts as killed
 when a named test fails; a run that exits non-zero without one (a crash) is reported as unclear, with its full
 output in `build/mutation_unclear/`. It exits 1 if a mutation survives, is unclear, or no longer applies. It does not mutate the C++ packer.

@@ -39,7 +39,8 @@ from typing import Dict
 import numpy as np
 
 from . import constants as C
-from .arm import BLOCK_BYTES, QK4_0, pack_q4_0_interleaved, q4_0_tile_bytes
+from .arm import BLOCK_BYTES, QK4_0, block_layout_extras, pack_q4_0_interleaved, q4_0_tile_bytes
+from .layout import layout_extras
 from .types import Tensor
 
 KLEIDIAI_VERSION = "v1.32.0"
@@ -123,6 +124,7 @@ def make_q4_0_kleidiai_tensor(
             "kleidiai.bl": r.bl,
             "kleidiai.lhs_zero_point": LHS_ZERO_POINT,
             "kleidiai.rhs_zero_point": RHS_ZERO_POINT,
+            **block_layout_extras(r.nr),
         },
     )
 
@@ -231,6 +233,8 @@ def make_q4_0_kleidiai_sme2_tensor(
             "kleidiai.lhs_zero_point": LHS_ZERO_POINT,
             "kleidiai.rhs_zero_point": RHS_ZERO_POINT,
             "kleidiai.padding_rows": "zero",
+            # one panel = nr rows x K: all blocks' weights, then all blocks' fp16 scales
+            **layout_extras("panel", [("weights", (k // QK4_0) * nr * 16), ("d", (k // QK4_0) * nr * 2)]),
         },
     )
 

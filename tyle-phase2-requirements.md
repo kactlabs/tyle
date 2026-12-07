@@ -78,10 +78,10 @@ Conventions for all items:
 - Technique: `tools/verify_llamacpp.py` extracts the packing code verbatim from `mmq_ref.cpp`, compiles it, and compares bytes for q4_0, q4_1, q8_0, q4_K, q5_K, q6_K and iq4_xs. Tile sizes are 288, 320, 608, 2368, 2880, 3360 and 2208 bytes.
 - Acceptance: the harness prints `ALL MATCH`, after checking that `mmq_ref.cpp` and `ggml_common_ref.h` have the git blob hashes of llama.cpp `56354d96`. Open: run it natively on an AMX machine.
 
-**A2. No fix-up pass at load.**
+**A2. No fix-up pass at load.** *Status: done on Apple M4 (README items 18 and 19).*
 - Requirement: the loader performs zero writes to tensor memory. Scales, mins and s8s8 compensation values live inside each tile.
 - Technique: pack-time only. q8_0 tiles already hold 512 B of quants, 32 B of fp16 scales and 64 B of int32 compensation. Extend the same rule to the K-quant tiles (sub-block scales and mins) and record the intra-tile offsets of each field in the layout descriptor.
-- Acceptance: map the file `PROT_READ`, run a forward pass, and confirm `Private_Dirty` is 0 for the tensor region in `/proc/<pid>/smaps`. Any copy-on-write page fails the test.
+- Acceptance: map the file `PROT_READ`, run a forward pass, and confirm `Private_Dirty` is 0 for the tensor region in `/proc/<pid>/smaps`. Any copy-on-write page fails the test. On macOS (Apple M4), `vmmap` replaces `smaps`: the file's mappings must be `r--` with 0 dirty bytes, every kernel weight pointer must lie inside them, and `phys_footprint` must not grow by more than 2% of the weights; a copy-on-write control must show as dirty (`tools/check_zero_repack.py`).
 
 **A3. `exec_order_index` drives prefetch.**
 - Requirement: first-token latency on a cold page cache beats an unadvised mmap.
