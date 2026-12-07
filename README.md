@@ -169,6 +169,18 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
     with W = 4: 1455 ms (1.04x); `F_RDADVISE` on the whole file at load: 202 ms; warm (compute only): 71 ms.
     The window size matters little on this disk; W = 16 is best. `--quick` runs a 12-layer version for the
     test suite. Only the internal SSD was measured: there is no external or network disk on this machine.
+22. **Cross-process sharing on Apple M4 (requirements A5):** `tools/check_shared_mapping.py` runs 1, 2 and 4
+    processes at the same time on the 35 MiB SME2 model from item 19. Each loads the weights, runs one SME2 GEMV
+    per tensor, and measures itself while all are alive. macOS has no PSS, so each process reads its mapping with
+    `proc_pidinfo(PROC_PIDREGIONINFO)`. With TYLE, every process maps the same VM object, with no shadow
+    (copy-on-write) object and no dirtied pages; the PSS equivalent (private + shared/N resident pages, summed)
+    is 35.1 MiB, one copy, for N = 1, 2 and 4, and the summed footprint grows by 0.2 MiB at most. Loading the
+    same weights the llama.cpp way (repack into private buffers) costs 35 MiB of weight copies per process: 70
+    MiB for N = 2 and 140 MiB for N = 4 (120 and 247 MiB footprint with numpy's temporaries). A control in
+    which 2 processes patch tensors through copy-on-write mappings is flagged (shadow depth 4, 8 dirtied pages,
+    share mode `COW`). macOS reports a mapping held by a single process as `PRIVATE` with its resident pages
+    counted as private even though they are clean file pages, so private page counts are not used as the copy
+    test. The TYLE package needed no change for A5: `tyle.load` already maps files read-only and shared (A2).
 
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.

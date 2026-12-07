@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tyle.exec_order_steps`, `tyle.evict_page_cache` and `tyle.resident_fraction`.
 - `TyleFile.mapping` and `TyleFile.path`, set by `tyle.load`.
 - `tools/bench_prefetch.py`, which measures cold first-token time with and without prefetch on Apple M4.
+- `tools/check_shared_mapping.py`, which shows on Apple M4 that 1, 2 and 4 concurrent processes on one TYLE file
+  share a single copy of the weights, and measures the per-process copies of llama.cpp-style runtime repacking.
 - Test suite in `tests/` (standard library `unittest`, 232 tests) and `tools/mutation_check.py`, which applies
   small bugs to a scratch copy and reports any the tests miss.
 - `tyle-phase2-requirements.md` with technique requirements and acceptance tests for items A1 to D32.

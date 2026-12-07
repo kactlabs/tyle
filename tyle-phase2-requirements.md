@@ -93,10 +93,10 @@ Conventions for all items:
 - Technique: a header flag selects 2 MiB alignment for the data start and for each tensor; the writer reports the padding cost. At load, call `madvise(MADV_HUGEPAGE)` on the mapping. File-backed THP depends on kernel config and filesystem, and `MAP_HUGETLB` does not work on ordinary files. 1 GiB pages need hugetlbfs and are an optional mode, not the default.
 - Acceptance: padding is under 1% of file size *(proposed)* for a 7B model; `FilePmdMapped` or `AnonHugePages` in `smaps` shows the actual outcome; decode tok/s is compared with 4 KiB pages.
 
-**A5. Cross-process sharing.**
+**A5. Cross-process sharing.** *Status: done on Apple M4 (README item 22).*
 - Requirement: N processes on one TYLE file use one copy of the weights.
 - Technique: `MAP_SHARED` with `PROT_READ` over the page cache, and no per-process weight buffers.
-- Acceptance: start 2 and 4 processes, then compare summed PSS with a single process. Do the same with GGUF plus runtime repack (each process holds its own CPU_REPACK buffer). Pass if summed PSS for weights stays within 5% of one copy *(proposed)*.
+- Acceptance: start 2 and 4 processes, then compare summed PSS with a single process. Do the same with GGUF plus runtime repack (each process holds its own CPU_REPACK buffer). Pass if summed PSS for weights stays within 5% of one copy *(proposed)*. macOS has no PSS: on Apple M4 each process reads its mapping with proc_pidinfo(PROC_PIDREGIONINFO), and the check requires one VM object across all processes, no shadow (copy-on-write) object or dirtied pages, a PSS equivalent (sum of private + shared/N resident pages) within 5% of one copy, and summed phys_footprint growth under 5% of one copy (`tools/check_shared_mapping.py`).
 
 **A6. Model larger than RAM.**
 - Requirement: a model bigger than RAM still runs, with throughput limited by disk bandwidth and not by thrashing.
