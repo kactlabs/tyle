@@ -3,9 +3,11 @@
 import struct
 from typing import List
 
+import numpy as np
+
 from . import constants as C
 from .metadata import encode_metadata
-from .types import TyleFile, payload_bytes
+from .types import TyleFile
 
 TENSOR_ALIGN = 64
 
@@ -16,6 +18,21 @@ def _align(n: int, a: int) -> int:
 
 def _tensor_meta_key(name: str, key: str) -> str:
     return f"tensor.{name}.{key}"
+
+
+def _payload_length(data) -> int:
+    """Byte length of a payload without copying it."""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return memoryview(data).nbytes
+    return int(np.asarray(data).nbytes)
+
+
+def _payload_view(data) -> memoryview:
+    """Flat byte view of a payload, in C order. Copies only if the array is not C-contiguous."""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return memoryview(data).cast("B")
+    arr = np.ascontiguousarray(np.asarray(data))
+    return memoryview(arr.reshape(-1).view(np.uint8))
 
 
 def _encode_directory(tf: TyleFile, offsets: List[int], lengths: List[int]) -> bytes:
@@ -78,13 +95,13 @@ def write(tf: TyleFile, path: str) -> None:
         for k, v in extras.items():
             metadata[_tensor_meta_key(t.name, k)] = v
 
-    payloads = [payload_bytes(t.data) for t in tf.tensors]
     order = list(range(len(tf.tensors)))
     if flags & C.FLAG_EXEC_ORDER:
         order.sort(key=lambda i: tf.tensors[i].exec_order_index)
 
+    # Payloads are streamed one tensor at a time (see _payload_view), so a model larger than RAM can be written.
     offsets = [0] * len(tf.tensors)
-    lengths = [len(p) for p in payloads]
+    lengths = [_payload_length(t.data) for t in tf.tensors]
     cursor = 0
     for i in order:
         cursor = _align(cursor, TENSOR_ALIGN)
@@ -126,4 +143,7 @@ def write(tf: TyleFile, path: str) -> None:
         f.write(b"\0" * (data_off - f.tell()))
         for i in order:
             f.write(b"\0" * (data_off + offsets[i] - f.tell()))
-            f.write(payloads[i])
+            view = _payload_view(tf.tensors[i].data)
+            if view.nbytes != lengths[i]:
+                raise ValueError(f"tensor {tf.tensors[i].name!r} changed size while being written")
+            f.write(view)

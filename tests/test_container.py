@@ -86,6 +86,35 @@ class RoundTripTests(TmpDirTestCase):
         self.assertEqual(loaded.version, (C.VERSION_MAJOR, C.VERSION_MINOR))
 
 
+class StreamingWriterTests(TmpDirTestCase):
+    """The writer streams payloads, so one shared array, bytes and non-contiguous arrays all work (A6)."""
+
+    def test_tensors_sharing_one_array_are_written_in_full(self):
+        layer = np.arange(1 << 16, dtype=np.uint8)
+        tensors = [tyle.Tensor(f"l{i}", layer.shape, layer, exec_order_index=i) for i in range(8)]
+        loaded = self.write_and_load(tensors, flags=C.FLAG_EXEC_ORDER)
+        for i in range(8):
+            np.testing.assert_array_equal(loaded.tensor(f"l{i}").data, layer)
+
+    def test_bytes_and_memoryview_payloads(self):
+        a = tyle.Tensor("a", (5,), b"hello", encoding=C.ENC_LUT)
+        b = tyle.Tensor("b", (3,), memoryview(b"xyz"), encoding=C.ENC_LUT)
+        loaded = self.write_and_load([a, b])
+        self.assertEqual(loaded.tensor("a").data.tobytes(), b"hello")
+        self.assertEqual(loaded.tensor("b").data.tobytes(), b"xyz")
+
+    def test_non_contiguous_array_is_written_in_c_order(self):
+        base = np.arange(24, dtype=np.int32).reshape(4, 6)
+        view = base[:, ::2]  # not contiguous
+        t = tyle.Tensor("w", view.shape, view)
+        np.testing.assert_array_equal(self.write_and_load([t]).tensor("w").data, view)
+
+    def test_multibyte_array_is_written_as_its_bytes(self):
+        data = np.linspace(-1, 1, 10, dtype=np.float32)
+        t = tyle.Tensor("w", data.shape, data)
+        np.testing.assert_array_equal(self.write_and_load([t]).tensor("w").data, data)
+
+
 class WriterValidationTests(TmpDirTestCase):
     def test_missing_required_key_is_named(self):
         md = base_metadata()

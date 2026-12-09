@@ -44,12 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tools/bench_prefetch.py`, which measures cold first-token time with and without prefetch on Apple M4.
 - `tools/check_shared_mapping.py`, which shows on Apple M4 that 1, 2 and 4 concurrent processes on one TYLE file
   share a single copy of the weights, and measures the per-process copies of llama.cpp-style runtime repacking.
+- `release_behind` option for `tyle.Prefetcher`, which drops finished steps from memory with
+  `msync(MS_INVALIDATE)` (`tyle.prefetch.release_range`), for models larger than RAM.
+- `tools/bench_larger_than_ram.py`, which runs a model of at least 1.5x RAM on Apple M4 and reports tok/s against
+  the disk bound, read amplification, resident fraction and swap growth.
 - Test suite in `tests/` (standard library `unittest`, 232 tests) and `tools/mutation_check.py`, which applies
   small bugs to a scratch copy and reports any the tests miss.
 - `tyle-phase2-requirements.md` with technique requirements and acceptance tests for items A1 to D32.
 
 ### Changed
 
+- `tyle.write` streams tensor payloads to disk one at a time from zero-copy views instead of building all of them
+  in memory first, so it can write models larger than RAM.
 - `tools/verify_llamacpp.py` checks that `mmq_ref.cpp` and `ggml_common_ref.h` have the git blob hashes of
   llama.cpp commit `56354d96` before it runs.
 - README documents the repack path order (AMX, aarch64 Q4_0, KleidiAI, RISC-V) and the status of each path.

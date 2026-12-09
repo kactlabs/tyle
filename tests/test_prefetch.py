@@ -151,6 +151,57 @@ class PrefetcherTests(TmpDirTestCase):
             self.assertTrue(pf.wait_advised(2))
 
 
+class ReleaseBehindTests(TmpDirTestCase):
+    """release_behind (requirements A6): finished steps are dropped, never the current one."""
+
+    def setUp(self):
+        super().setUp()
+        self.tf = write_model(self, [50000] * 6, list(range(6)))
+        self.steps = tyle.exec_order_steps(self.tf)
+
+    def test_releases_whole_pages_before_the_current_step(self):
+        released = Recorder()
+        with tyle.Prefetcher(self.tf, window=1, advise=Recorder(), release_behind=True, release=released) as pf:
+            pf.begin(0)
+            self.assertTrue(pf.wait_advised(1))
+            pf.begin(3)
+            self.assertTrue(pf.wait_released(3))
+            pf.begin(5)
+            self.assertTrue(pf.wait_released(5))
+        starts = [s.start for s in self.steps]
+        self.assertEqual(released.calls, [(starts[0], starts[3] - starts[0]), (starts[3], starts[5] - starts[3])])
+        for start, length in released.calls:
+            self.assertEqual(start % PAGE_SIZE, 0)
+            self.assertLessEqual(start + length, starts[5])  # never into the step the consumer is in
+        self.assertEqual(pf.released_bytes, starts[5] - starts[0])
+
+    def test_nothing_is_released_without_the_option(self):
+        released = Recorder()
+        with tyle.Prefetcher(self.tf, window=1, advise=Recorder(), release=released) as pf:
+            pf.begin(5)
+            self.assertTrue(pf.wait_advised(5))
+            time.sleep(0.05)
+        self.assertEqual(released.calls, [])
+        self.assertEqual(pf.released_bytes, 0)
+
+    def test_nothing_is_released_while_on_the_first_step(self):
+        released = Recorder()
+        with tyle.Prefetcher(self.tf, window=2, advise=Recorder(), release_behind=True, release=released) as pf:
+            pf.begin(0)
+            self.assertTrue(pf.wait_advised(2))
+            time.sleep(0.05)
+        self.assertEqual(released.calls, [])
+
+    def test_going_back_does_not_release_again(self):
+        released = Recorder()
+        with tyle.Prefetcher(self.tf, window=0, advise=Recorder(), release_behind=True, release=released) as pf:
+            pf.begin(4)
+            self.assertTrue(pf.wait_released(4))
+            pf.begin(1)
+            time.sleep(0.05)
+        self.assertEqual(len(released.calls), 1)
+
+
 @unittest.skipUnless(MACOS, "page-cache helpers and F_RDADVISE are macOS only")
 class PageCacheTests(TmpDirTestCase):
     def big_file(self, mib=32):
@@ -182,6 +233,48 @@ class PageCacheTests(TmpDirTestCase):
         while tyle.resident_fraction(path) < 0.95 and time.time() < deadline:
             time.sleep(0.01)
         self.assertGreater(tyle.resident_fraction(path), 0.95)  # read by the kernel, without touching a page
+
+    def test_release_range_drops_exactly_that_range(self):
+        path = self.big_file(32)
+        with open(path, "rb") as f:
+            mapping = __import__("mmap").mmap(f.fileno(), 0, access=__import__("mmap").ACCESS_READ)
+        try:
+            int(np.frombuffer(mapping, np.uint8)[::PAGE_SIZE].sum())  # make every page resident
+            half = len(mapping) // 2
+            tyle.prefetch.release_range(mapping, 0, half)
+            pages = np.frombuffer(self.residency(mapping), np.uint8) & 1
+            self.assertEqual(int(pages[: half // PAGE_SIZE].sum()), 0)
+            self.assertEqual(int(pages[half // PAGE_SIZE :].sum()), half // PAGE_SIZE)
+            with self.assertRaisesRegex(ValueError, "page size"):
+                tyle.prefetch.release_range(mapping, 100, 4096)
+        finally:
+            mapping.close()
+
+    @staticmethod
+    def residency(mapping):
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+        vec = ctypes.create_string_buffer(len(mapping) // PAGE_SIZE)
+        libc.mincore(np.frombuffer(mapping, np.uint8, count=1).ctypes.data, len(mapping), vec)
+        return vec.raw
+
+    def test_release_behind_keeps_a_pass_small_in_memory(self):
+        path = self.path("m.tyle")
+        write_model(self, [4 << 20] * 16, list(range(16)), path=path)
+        tyle.evict_page_cache(path)
+        tf = tyle.load(path)
+        peak = 0.0
+        with tyle.Prefetcher(tf, window=2, release_behind=True) as pf:
+            for i, step in enumerate(tyle.exec_order_steps(tf)):
+                pf.begin(i)
+                pf.wait_advised(min(i + 2, 15))
+                int(np.asarray(tf.tensor(step.tensors[0]).data)[::PAGE_SIZE].sum())
+                pf.wait_released(i)
+                peak = max(peak, tyle.resident_fraction(path))
+        self.assertLess(peak, 0.5)  # a window of 2 plus the current step is 3 of 16 steps
+        self.assertLess(tyle.resident_fraction(path), 0.2)
 
     def test_rdadvise_rejects_a_closed_descriptor(self):
         path = self.big_file(1)

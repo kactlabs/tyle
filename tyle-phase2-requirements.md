@@ -98,7 +98,7 @@ Conventions for all items:
 - Technique: `MAP_SHARED` with `PROT_READ` over the page cache, and no per-process weight buffers.
 - Acceptance: start 2 and 4 processes, then compare summed PSS with a single process. Do the same with GGUF plus runtime repack (each process holds its own CPU_REPACK buffer). Pass if summed PSS for weights stays within 5% of one copy *(proposed)*. macOS has no PSS: on Apple M4 each process reads its mapping with proc_pidinfo(PROC_PIDREGIONINFO), and the check requires one VM object across all processes, no shadow (copy-on-write) object or dirtied pages, a PSS equivalent (sum of private + shared/N resident pages) within 5% of one copy, and summed phys_footprint growth under 5% of one copy (`tools/check_shared_mapping.py`).
 
-**A6. Model larger than RAM.**
+**A6. Model larger than RAM.** *Status: implemented on Apple M4 (README item 23); the full-size run (1.5x RAM, about 54 GiB) is pending.*
 - Requirement: a model bigger than RAM still runs, with throughput limited by disk bandwidth and not by thrashing.
 - Technique: sequential-window prefetch (as A3) plus `madvise(MADV_DONTNEED)` or `MADV_COLD` on layers already used. Decode must read every dense weight once per token, so the upper bound is disk bandwidth divided by model bytes. For MoE, only the active experts are read.
 - Acceptance: run a model of at least 1.5× RAM; report tok/s against the disk-bandwidth bound and the major-fault rate per token.

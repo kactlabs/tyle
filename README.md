@@ -181,6 +181,22 @@ Progress against the spec (v0.2 draft): https://csp.gitbook.io/genai/foss/tyle
     share mode `COW`). macOS reports a mapping held by a single process as `PRIVATE` with its resident pages
     counted as private even though they are clean file pages, so private page counts are not used as the copy
     test. The TYLE package needed no change for A5: `tyle.load` already maps files read-only and shared (A2).
+23. **Models larger than RAM (requirements A6):** `tyle.write` now streams payloads one tensor at a time from
+    zero-copy byte views, so writing a model needs no more memory than its largest non-contiguous tensor (it
+    used to build every payload as bytes first). `tyle.Prefetcher(..., release_behind=True)` drops each finished
+    step from memory once the consumer has moved past it, with `msync(MS_INVALIDATE)` on whole pages before the
+    current step (`tyle.prefetch.release_range`). On macOS that is the only call that does this: on a cached
+    256 MiB mapping it drops exactly the given half, while `madvise(MADV_DONTNEED)` and `MADV_FREE` leave the
+    pages resident and `MADV_PAGEOUT` is not supported. One Prefetcher covers one pass; use a new one per token.
+    `tools/bench_larger_than_ram.py` builds an SME2 Q4_0 model (16384 x 4096 layers, 36 MiB each) of at least
+    1.5x RAM by default and runs tokens in three modes (plain mmap, prefetch, prefetch + release), reporting
+    tok/s against the disk bound, disk bytes read per token (read amplification: 1.00x means each weight read
+    once), resident fraction and swap growth. macOS counts a fault on a file page as `ru_majflt` and `ri_pageins`
+    even when the page is cached, so the tool measures disk reads with `ri_diskio_bytesread` instead. The
+    `--quick` run (2 GiB, 1 token, not larger than RAM) gives: plain mmap 0.26 tok/s (9% of the disk bound),
+    prefetch 3.08 tok/s (102%), prefetch + release 2.56 tok/s (85%) with 1.8% of the file resident afterwards;
+    all modes read 1.00x the model per token. The full-size run (at least 54 GiB on this 36 GiB M4) has not
+    been run yet.
 
 Per-tensor parameters (e.g. `lut.bits`, `amx.source_quant`) go in `Tensor.extras` and are stored in the
 metadata block as `tensor.<name>.<key>`.
@@ -295,7 +311,7 @@ KleidiAI one) is missing, and the AMX one also skips without a SIMDe checkout
 (set `SIMDE_DIR`, or run `tools/verify_llamacpp.py` once to clone it). The native packer tests skip when
 `tyle._amxpack` is not built.
 
-`python tools/mutation_check.py` checks the tests themselves. It applies 133 small bugs one at a time to a
+`python tools/mutation_check.py` checks the tests themselves. It applies 141 small bugs one at a time to a
 scratch copy of the Python sources and reports any the suite fails to catch. A mutation only counts as killed
 when a named test fails; a run that exits non-zero without one (a crash) is reported as unclear, with its full
 output in `build/mutation_unclear/`. It exits 1 if a mutation survives, is unclear, or no longer applies. It does not mutate the C++ packer.

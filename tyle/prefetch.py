@@ -15,6 +15,11 @@ Two read-ahead methods:
 
 "rdadvise" is the default; it is implemented for macOS only.
 
+With `release_behind=True` (requirements A6, models larger than RAM) the thread also drops every finished step
+from memory once the consumer has moved past it, with msync(MS_INVALIDATE), so the resident part of the model stays
+about one window wide instead of filling RAM. A Prefetcher covers one pass over the model, in step order; use a new
+one for the next pass (the next token).
+
 `evict_page_cache` and `resident_fraction` make and verify a cold start without root: on macOS,
 msync(MS_INVALIDATE) on a read-only shared mapping drops the file's clean pages from the page cache, and mincore
 reports how many pages are still resident. Both are implemented for macOS only.
@@ -99,7 +104,8 @@ class Prefetcher:
     """
 
     def __init__(self, tf: TyleFile, window: int, method: str = "rdadvise",
-                 advise: Optional[Callable[[int, int], None]] = None):
+                 advise: Optional[Callable[[int, int], None]] = None, release_behind: bool = False,
+                 release: Optional[Callable[[int, int], None]] = None):
         if window < 0:
             raise ValueError(f"window must be >= 0, got {window}")
         if method not in METHODS:
@@ -107,7 +113,13 @@ class Prefetcher:
         self.steps = exec_order_steps(tf)
         self.window = window
         self.method = method
+        self.release_behind = release_behind
+        self.released_bytes = 0
         self._fd: Optional[int] = None
+        if release_behind and release is None:
+            mapping = tf.mapping
+            release = lambda start, length: release_range(mapping, start, length)  # noqa: E731
+        self._release = release
         if advise is None:
             if method == "willneed":
                 mapping = tf.mapping
@@ -123,6 +135,8 @@ class Prefetcher:
         self._cond = threading.Condition()
         self._target = -1      # highest step position the consumer wants advised
         self._advised = -1     # highest step position advised so far
+        self._current = -1     # step position the consumer is in (begin was called with it)
+        self._released = 0     # steps [0, _released) have been released (release_behind only)
         self._stop = False
         self._error: Optional[BaseException] = None
         self._thread = threading.Thread(target=self._run, name="tyle-prefetch", daemon=True)
@@ -141,12 +155,21 @@ class Prefetcher:
             raise IndexError(f"step {step} outside 0..{len(self.steps) - 1}")
         with self._cond:
             self._target = max(self._target, min(step + self.window, len(self.steps) - 1))
+            self._current = step
             self._cond.notify()
 
     def wait_advised(self, step: int, timeout: float = 5.0) -> bool:
         """Block until step `step` has been advised (for tests and diagnostics). Returns False on timeout."""
         with self._cond:
             return self._cond.wait_for(lambda: self._advised >= step or self._error is not None, timeout)
+
+    def wait_released(self, steps: int, timeout: float = 5.0) -> bool:
+        """Block until the first `steps` steps have been released (release_behind only). False on timeout."""
+        with self._cond:
+            return self._cond.wait_for(lambda: self._released >= steps or self._error is not None, timeout)
+
+    def _pending_release(self) -> bool:
+        return self.release_behind and self._released < self._current
 
     @property
     def advised_through(self) -> int:
@@ -170,15 +193,31 @@ class Prefetcher:
         try:
             while True:
                 with self._cond:
-                    self._cond.wait_for(lambda: self._stop or self._advised < self._target)
+                    self._cond.wait_for(
+                        lambda: self._stop or self._advised < self._target or self._pending_release()
+                    )
                     if self._stop:
                         return
-                    position = self._advised + 1
-                step = self.steps[position]
-                if step.end > step.start:
-                    self._advise(step.start, step.end - step.start)
+                    advise_next = self._advised < self._target  # read-ahead first: it is on the critical path
+                    position = self._advised + 1 if advise_next else None
+                    release_upto = self._current
+                if advise_next:
+                    step = self.steps[position]
+                    if step.end > step.start:
+                        self._advise(step.start, step.end - step.start)
+                    with self._cond:
+                        self._advised = position
+                        self._cond.notify_all()
+                    continue
+                # Release finished steps: whole pages from the first unreleased step up to the current step's
+                # page-aligned start, so a page shared with the current step is never dropped.
+                start = self.steps[self._released].start
+                end = self.steps[release_upto].start
+                if end > start:
+                    self._release(start, end - start)
+                    self.released_bytes += end - start
                 with self._cond:
-                    self._advised = position
+                    self._released = release_upto
                     self._cond.notify_all()
         except BaseException as e:  # surfaced by close()
             with self._cond:
@@ -206,6 +245,19 @@ def _libc():
 def _map(path: str) -> mmap.mmap:
     with open(path, "rb") as f:
         return mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+
+
+def release_range(mapping, start: int, length: int) -> None:
+    """Drop [start, start + length) of a read-only file mapping from memory and the page cache (macOS).
+
+    msync(MS_INVALIDATE) on a page-aligned range removes exactly those pages; madvise(MADV_DONTNEED) and
+    MADV_FREE have no effect on file pages on macOS, and MADV_PAGEOUT is not supported. Raises OSError on failure.
+    """
+    _require_macos()
+    if start % PAGE_SIZE:
+        raise ValueError(f"start {start} is not a multiple of the page size {PAGE_SIZE}")
+    if _libc().msync(_base_address(mapping) + start, length, MS_INVALIDATE) != 0:
+        raise OSError(ctypes.get_errno(), f"msync(MS_INVALIDATE) failed at offset {start}")
 
 
 def evict_page_cache(path: str) -> None:
