@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TYLE | A CPU-native model format for local LLM inference</title>
+  <meta name="description" content="TYLE (Tiled Inference Layout Encoding) is a CPU-native, single-file model format for local LLM inference: mmap-friendly container, T-MAC LUT packing and llama.cpp-compatible AMX tiles.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+
+  <!-- ============ HEADER ============ -->
+  <header class="site-header">
+    <nav class="nav">
+      <a class="logo" href="/" aria-label="TYLE home">
+        <span class="logo-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="logo-word">TYLE</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="#features">features</a></li>
+        <li><a href="#quickstart">quickstart</a></li>
+        <li><a href="#layout">layout</a></li>
+        <li><a href="#limits">limits</a></li>
+        <li><a href="https://deepwiki.com/kactlabs/tyle">docs</a></li>
+      </ul>
+      <a class="btn btn-accent btn-sm" href="https://github.com/kactlabs/tyle">GitHub &rarr;</a>
+    </nav>
+  </header>
+
+  <main>
+
+    <!-- ============ HERO ============ -->
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="eyebrow-tag">v0.2</span> Tiled Inference Layout Encoding</p>
+        <h1>Model weights,<br><span class="accent">laid out for the CPU.</span></h1>
+        <p class="hero-sub">A single-file model format for local LLM inference. Weights are stored pre-packed for LUT and AMX kernels, in execution order, and load as zero-copy views over an mmap.</p>
+        <div class="hero-cta">
+          <code class="term">pip install tyle</code>
+          <a class="btn btn-ghost" href="https://deepwiki.com/kactlabs/tyle">Read Doc</a>
+        </div>
+        <ul class="hero-meta">
+          <li><b>Python + C++</b></li>
+          <li><b>numpy</b> only</li>
+          <li>spec <b>v0.2 draft</b></li>
+        </ul>
+      </div>
+
+      <!-- AMX tile visual: one 608-byte tile -->
+      <figure class="tile-fig" aria-label="Layout of one 608-byte AMX q8_0 tile">
+        <figcaption class="tile-cap"><span>amx tile</span><span>608 B</span></figcaption>
+        <div class="tile-grid" aria-hidden="true">
+          <div class="seg seg-q"><span>int8 quants</span><em>512 B &middot; VNNI</em></div>
+          <div class="seg seg-d"><span>fp16 scales</span><em>32 B</em></div>
+          <div class="seg seg-c"><span>int32 comp</span><em>64 B</em></div>
+        </div>
+        <p class="tile-foot">grid = N/16 &times; K/32 tiles &middot; byte-exact with llama.cpp <code>pack_B</code></p>
+      </figure>
+    </section>
+
+    <!-- ============ QUICKSTART ============ -->
+    <section class="section" id="quickstart">
+      <header class="section-head">
+        <p class="kicker">01 / quickstart</p>
+        <h2>Pack, write, mmap.</h2>
+      </header>
+
+      <div class="console">
+        <div class="console-bar">
+          <span class="console-file">quickstart.py</span>
+          <span class="console-lang">python</span>
+        </div>
+        <div class="console-body">
+          <pre class="code"><code><span class="k">import</span> numpy <span class="k">as</span> np
+<span class="k">import</span> tyle
+<span class="k">from</span> tyle <span class="k">import</span> constants <span class="k">as</span> C
+
+<span class="c"># quantize float weights (N, K) to q8_0, pack into AMX tiles</span>
+w = np.random.randn(<span class="n">64</span>, <span class="n">128</span>).astype(np.float32)
+qs, d = tyle.quantize_q8_0(w)
+ffn = tyle.make_amx_q8_0_tensor(<span class="s">"blk.0.ffn_up"</span>, qs, d)
+
+tf = tyle.TyleFile(
+    metadata={
+        <span class="s">"tyle.arch"</span>: <span class="s">"llama"</span>, <span class="s">"tyle.name"</span>: <span class="s">"demo"</span>,
+        <span class="s">"tyle.context_length"</span>: tyle.Typed(C.VT_U32, <span class="n">2048</span>),
+        <span class="c"># ... other required tyle.* keys</span>
+        <span class="s">"tyle.target_isa"</span>: [<span class="s">"amx_int8"</span>],
+    },
+    tensors=[ffn],
+)
+tyle.write(tf, <span class="s">"demo.tyle"</span>)
+
+<span class="c"># load: zero-copy view over an mmap</span>
+t = tyle.load(<span class="s">"demo.tyle"</span>).tensor(<span class="s">"blk.0.ffn_up"</span>)
+print(tyle.amx_q8_0_view(t).shape)</code></pre>
+          <aside class="output">
+            <p class="output-label">&gt; stdout</p>
+            <pre class="output-text"><span class="ok">(4, 4, 608)</span>
+
+N/16 x K/32 tiles
+
+each tile:
+  512 B  int8 quants
+  32 B   fp16 scales
+  64 B   int32 comp</pre>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ FEATURES ============ -->
+    <section class="section" id="features">
+      <header class="section-head">
+        <p class="kicker">02 / features</p>
+        <h2>Packed once, read straight from disk.</h2>
+        <p class="section-sub">TYLE stores weights in the layout CPU kernels consume, so loading a model does not repack anything.</p>
+      </header>
+
+      <div class="feature-grid">
+        <article class="card">
+          <p class="card-tag">container</p>
+          <h3>One file, mmap-ready</h3>
+          <p>64-byte header with magic <code>TYLE</code>, GGUF-style typed metadata, a tensor directory and page-aligned tensor data. The reader returns zero-copy numpy views.</p>
+        </article>
+        <article class="card">
+          <p class="card-tag">lut</p>
+          <h3>T-MAC lookup-table packing</h3>
+          <p><code>pack_lut_weights</code> ports T-MAC <code>preprocess_weights</code> for low-bit weights. The tuning is stored as <code>lut.*</code> keys, and a mismatch is rejected on load.</p>
+        </article>
+        <article class="card">
+          <p class="card-tag">amx</p>
+          <h3>Seven ggml quants to AMX tiles</h3>
+          <p>A portable C++ port of llama.cpp <code>mmq.cpp</code> packs q4_0, q4_1, q8_0, q4_K, q5_K, q6_K and iq4_xs. It takes raw GGUF blocks and runs on any CPU.</p>
+        </article>
+        <article class="card">
+          <p class="card-tag">verified</p>
+          <h3>Byte-exact with llama.cpp</h3>
+          <p><code>tools/verify_llamacpp.py</code> compiles llama.cpp's own packing code against SIMDe and compares output bytes. All seven quants match at three sizes each.</p>
+        </article>
+        <article class="card">
+          <p class="card-tag">layout</p>
+          <h3>Execution order on disk</h3>
+          <p>With <code>FLAG_EXEC_ORDER</code> set, tensors are written in <code>exec_order_index</code> order, so a forward pass reads the file front to back. Each tensor is 64-byte aligned.</p>
+        </article>
+        <article class="card">
+          <p class="card-tag">hints</p>
+          <h3>Schedule and NUMA maps</h3>
+          <p>Optional schedule hints give threads and tile sizes per machine class. An optional NUMA shard map splits tensors by row or column across sockets.</p>
+        </article>
+      </div>
+
+      <ul class="chip-list" aria-label="More capabilities">
+        <li>write() / load()</li>
+        <li>typed metadata</li>
+        <li>required-key checks</li>
+        <li>per-tensor extras</li>
+        <li>q8_0 quantizer</li>
+        <li>lut_view()</li>
+        <li>amx_view()</li>
+        <li>gpu_offload_score</li>
+        <li>version checks</li>
+      </ul>
+    </section>
+
+    <!-- ============ FILE LAYOUT + CHECKS ============ -->
+    <section class="section" id="layout">
+      <header class="section-head">
+        <p class="kicker">03 / layout</p>
+        <h2>Inside a .tyle file.</h2>
+        <p class="section-sub">Little-endian throughout. Header offsets point at each block, and tensor data starts on a 4096-byte page.</p>
+      </header>
+
+      <div class="layout-wrap">
+        <ol class="memmap" aria-label="TYLE file blocks in order">
+          <li class="mm mm-header"><span class="mm-name">header</span><span class="mm-size">64 B</span><span class="mm-desc">magic "TYLE", version, block offsets, flags</span></li>
+          <li class="mm"><span class="mm-name">metadata</span><span class="mm-size">var</span><span class="mm-desc">typed KV: tyle.* and tensor.&lt;name&gt;.*</span></li>
+          <li class="mm"><span class="mm-name">directory</span><span class="mm-size">var</span><span class="mm-desc">name, dims, encoding, quant_bits, tile_layout, exec_order_index, gpu_offload_score</span></li>
+          <li class="mm mm-opt"><span class="mm-name">schedule</span><span class="mm-size">opt</span><span class="mm-desc">machine class, threads, tile m/n/k</span></li>
+          <li class="mm mm-opt"><span class="mm-name">numa map</span><span class="mm-size">opt</span><span class="mm-desc">per-socket shard offsets</span></li>
+          <li class="mm mm-pad"><span class="mm-name">padding</span><span class="mm-size">&rarr; 4096</span><span class="mm-desc">page align</span></li>
+          <li class="mm mm-data"><span class="mm-name">tensor data</span><span class="mm-size">64 B align</span><span class="mm-desc">payloads, in exec order when flagged</span></li>
+        </ol>
+
+        <div class="checks">
+          <h3>Strict by design</h3>
+          <p>The writer refuses missing required <code>tyle.*</code> keys and duplicate tensor names. The reader rejects a bad magic, a different major version, set reserved bits and tensors that run past the end of the file.</p>
+          <p><code>lut_view</code> and <code>amx_view</code> raise an error when a tensor was packed with different parameters or tile geometry, instead of returning wrong data.</p>
+          <ul class="status-list">
+            <li><span>zero-copy mmap load</span><b class="st st-on">ON</b></li>
+            <li><span>page-aligned tensor data</span><b class="st st-on">ON</b></li>
+            <li><span>tuning checked on view</span><b class="st st-on">ON</b></li>
+            <li><span>repack at load time</span><b class="st st-off">OFF</b></li>
+            <li><span>reserved bits accepted</span><b class="st st-off">OFF</b></li>
+            <li><span>missing keys tolerated</span><b class="st st-off">OFF</b></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ LIMITATIONS ============ -->
+    <section class="section" id="limits">
+      <header class="section-head">
+        <p class="kicker">04 / limits</p>
+        <h2>Honest about the edges.</h2>
+      </header>
+      <ul class="limits">
+        <li>No kernels yet. Nothing runs LUT or AMX matmuls, so no model output has been checked.</li>
+        <li>AMX packing is checked under SIMDe emulation, never on real AMX hardware.</li>
+        <li>No converter yet from Hugging Face or GGUF models to .tyle.</li>
+        <li>GROUPWISE, CODEBOOK and SIMD_BLOCKED exist only as enum values.</li>
+        <li>The sparsity block and GPU repack hint are reserved but not specified.</li>
+        <li>No 2 MB huge-page alignment. Only the major version is checked.</li>
+      </ul>
+    </section>
+
+    <!-- ============ CTA ============ -->
+    <section class="cta">
+      <h2>Ready to lay out your weights?</h2>
+      <div class="hero-cta">
+        <code class="term">pip install tyle</code>
+        <a class="btn btn-accent" href="https://github.com/kactlabs/tyle">View on GitHub</a>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ============ FOOTER ============ -->
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <a class="logo" href="/">
+        <span class="logo-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="logo-word">TYLE</span>
+      </a>
+      <ul class="footer-links">
+        <li><a href="https://github.com/kactlabs/tyle">GitHub</a></li>
+        <li><a href="https://deepwiki.com/kactlabs/tyle">DeepWiki</a></li>
+      </ul>
+      <p class="copyright">Built by kactlabs</p>
+    </div>
+  </footer>
+
+</body>
+</html>
